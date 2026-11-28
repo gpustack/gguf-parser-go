@@ -79,6 +79,14 @@ benchmark:
 
 	@echo "--- $@ ---"
 
+FUZZTIME ?= 60s
+fuzz:
+	@echo "+++ $@ +++"
+
+	go test -run='^$$' -fuzz=FuzzParseGGUFFile -fuzztime=$(FUZZTIME) $(SRCDIR)
+
+	@echo "--- $@ ---"
+
 gguf-parser:
 	[[ -d "$(SRCDIR)/.dist" ]] || mkdir -p "$(SRCDIR)/.dist"
 

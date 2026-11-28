@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"strings"
@@ -263,34 +264,98 @@ func TestParseGGUFFileFromOllama(t *testing.T) {
 	}
 }
 
-// FuzzParseGGUFFile writes the fuzz input to a temp file and calls ParseGGUFFile.
-// Any panic during parsing will be reported by the fuzzing harness.
+// FuzzParseGGUFFile parses the input through the seam the remote readers use,
+// an in-memory seeker, then drives every reader a caller can reach on what the
+// parse accepted. Nothing may panic, and the sizes may not exceed the file.
+// The seeds are the shapes that reached a strict accessor or an unguarded
+// index before the readers were validated.
 func FuzzParseGGUFFile(f *testing.F) {
-	buf := new(bytes.Buffer)
 	bo := binary.LittleEndian
-
 	for _, v := range []GGUFMagic{GGUFMagicGGML, GGUFMagicGGMF, GGUFMagicGGJT, GGUFMagicGGUFLe, GGUFMagicGGUFBe} {
-		_ = binary.Write(buf, bo, uint32(v))
-		f.Add(buf.Bytes())
-		buf.Reset()
+		f.Add(bo.AppendUint32(nil, uint32(v)))
 	}
+	f.Add([]byte("FUGG\x00\x00\x00\x00GG>?\x00\x00\x00\x000000"))
+
+	str := func(key, value string) GGUFMetadataKV {
+		return GGUFMetadataKV{Key: key, ValueType: GGUFMetadataValueTypeString, Value: value}
+	}
+	u32 := func(key string, value uint32) GGUFMetadataKV {
+		return GGUFMetadataKV{Key: key, ValueType: GGUFMetadataValueTypeUint32, Value: value}
+	}
+	u64 := func(key string, value uint64) GGUFMetadataKV {
+		return GGUFMetadataKV{Key: key, ValueType: GGUFMetadataValueTypeUint64, Value: value}
+	}
+	array := func(key string, items ...any) GGUFMetadataKV {
+		return GGUFMetadataKV{
+			Key: key, ValueType: GGUFMetadataValueTypeArray,
+			Value: GGUFMetadataKVArrayValue{Type: GGUFMetadataValueTypeUint64, Array: items},
+		}
+	}
+	llama := str("general.architecture", "llama")
+	for _, kvs := range [][]GGUFMetadataKV{
+		{llama},
+		{llama, str("llama.context_length", "x")},
+		{llama, u64("llama.pooling_type", 1)},
+		{llama, u32("llama.attention.causal", 1)},
+		{llama, u32("llama.rope.scaling.finetuned", 1)},
+		{llama, u32("llama.rope.scaling.type", 1)},
+		{llama, array("llama.attention.head_count")},
+		{llama, array("llama.attention.sliding_window")},
+		{llama, array("llama.feed_forward_length")},
+		{llama, array("llama.attention.head_count_kv", uint64(8))},
+		{llama, u32("general.alignment", 0x80000000)},
+		{u32("general.alignment", 0xFFFFFFFF)},
+		{str("general.architecture", "clip"), str("clip.projector_type", "x"), u32("clip.has_llava_projector", 1)},
+		{str("general.type", "adapter"), u32("adapter.type", 1)},
+	} {
+		f.Add(projectorGGUFBytes(kvs))
+	}
+	f.Add(tensorGGUFBytes([]GGUFMetadataKV{llama, u32("general.alignment", 1)}, 1, 0, 4))
+	f.Add(tensorGGUFBytes([]GGUFMetadataKV{llama, u32("general.alignment", 64)}, 1, 64, 4))
+	f.Add(tensorGGUFBytes([]GGUFMetadataKV{llama}, 1, 0, 0))
+	f.Add(tensorGGUFBytes([]GGUFMetadataKV{llama, u32("general.alignment", 32)}, 2, 32, 8))
+	f.Add(tensorGGUFBytes([]GGUFMetadataKV{llama, u32("general.alignment", 32)}, 2, 32, 4))
+	f.Add(ggufBytes([]GGUFMetadataKV{u32("general.alignment", 0x80000000)}, []testTensor{{name: "t", dims: []uint64{1, 0}}}, 0, 0))
+	// A diffusion model whose in-paint feature tensor has one dimension, and a
+	// vision projector whose tensors have one dimension. Both used to index past
+	// the tensor's rank.
+	f.Add(ggufBytes(nil, []testTensor{
+		{name: "model.diffusion_model.output_blocks.11.1.transformer_blocks.0.attn2.to_v.weight", dims: []uint64{1, 1}},
+		{name: "model.diffusion_model.input_blocks.0.0.weight", dims: []uint64{1}},
+	}, 32, 8))
+	for _, name := range []string{"resampler.query", "a.position_embd.weight"} {
+		f.Add(ggufBytes(projectorKVs("resampler", 14), []testTensor{{name: name, dims: []uint64{4}}}, 32, 4))
+	}
+	f.Add(projectorGGUFBytes(projectorKVs("mlp", 0)))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		tmp, err := os.CreateTemp("", "gguf_fuzz_*.gguf")
+		// A metadata-only file fits well under this; larger inputs only slow the
+		// mutation engine down.
+		if len(data) > 1<<20 {
+			return
+		}
+		gf, err := parseGGUFFile(ggufShardFiles("fuzz.gguf"), _GGUFReadOptions{}, func(string) (_GGUFFileReadSeeker, error) {
+			r := bytes.NewReader(data)
+			return _GGUFFileReadSeeker{io.NopCloser(r), r, int64(len(data))}, nil
+		})
 		if err != nil {
-			t.Fatalf("create tmp: %v", err)
+			return
 		}
-		defer os.Remove(tmp.Name())
-
-		if _, err := tmp.Write(data); err != nil {
-			t.Fatalf("write tmp: %v", err)
+		_ = gf.Architecture()
+		_ = gf.Tokenizer()
+		_ = gf.Metadata()
+		_ = gf.EstimateLLaMACppRun()
+		_ = gf.EstimateStableDiffusionCppRun()
+		if gf.ModelSize > gf.Size {
+			t.Fatalf("model size %d exceeds the file size %d", gf.ModelSize, gf.Size)
 		}
-		if err := tmp.Close(); err != nil {
-			t.Fatalf("close tmp: %v", err)
+		if gf.TensorDataStartOffset > int64(gf.Size) {
+			t.Fatalf("tensor data offset %d lies past the file size %d", gf.TensorDataStartOffset, gf.Size)
 		}
-
-		// Call the public ParseGGUFFile which exercises parseGGUFFile.
-		_, _ = ParseGGUFFile(tmp.Name())
+		if len(gf.SplitModelSizes) != len(gf.SplitSizes) || len(gf.SplitModelSizes) != len(gf.SplitTensorDataStartOffsets) {
+			t.Fatalf("split sizes disagree: %d sizes, %d model sizes, %d offsets",
+				len(gf.SplitSizes), len(gf.SplitModelSizes), len(gf.SplitTensorDataStartOffsets))
+		}
 	})
 }
 
