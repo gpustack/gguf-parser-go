@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/bits"
 	"regexp"
+	"slices"
 	"strings"
 
 	"golang.org/x/exp/constraints"
@@ -341,25 +342,6 @@ func parseGGUFFile(files ggufFiles, o _GGUFReadOptions, open func(string) (_GGUF
 		}
 	}
 
-	// tensor data consistency
-	//
-	// A tensor type identifies a block layout. A file written with a different
-	// layout under the same type id declares tensors whose bytes the file cannot
-	// hold, and llama.cpp refuses it with "failed to read tensor data". Reporting
-	// such a file as parsed tells a caller it can load something it cannot.
-	// Checked only for a single file, where every tensor is accounted for by one
-	// offset and one size.
-	if files.count == 1 && gf.TensorDataStartOffset >= 0 &&
-		uint64(gf.TensorDataStartOffset) <= uint64(gf.Size) {
-		held := uint64(gf.Size) - uint64(gf.TensorDataStartOffset)
-		if want := gf.TensorInfos.Bytes(); want > held {
-			return nil, fmt.Errorf(
-				"tensor data needs %d bytes but only %d follow the header: "+
-					"a tensor type's block layout does not match how the file was written",
-				want, held)
-		}
-	}
-
 	if err := gf.validateMetadata(); err != nil {
 		return nil, err
 	}
@@ -439,6 +421,11 @@ func (gf *GGUFFile) readShard(f _GGUFFileReadSeeker, o _GGUFReadOptions, index, 
 	}
 	gf.Header.MetadataKVCount += metadataKVCount
 
+	// The alignment of this shard, which pads its own data section; a later
+	// shard does not inherit the first one's. Some writers omit it; 32 is the
+	// default.
+	var ag uint32 = 32
+
 	// metadata kv
 	{
 		rd := _GGUFMetadataReader{_GGUFReader: rd}
@@ -455,6 +442,19 @@ func (gf *GGUFFile) readShard(f _GGUFFileReadSeeker, o _GGUFReadOptions, index, 
 				return fmt.Errorf("duplicate metadata key %q", kv.Key)
 			}
 			seen[kv.Key] = struct{}{}
+			if kv.Key == "general.alignment" {
+				if kv.ValueType != GGUFMetadataValueTypeUint32 {
+					return fmt.Errorf("metadata key %q holds a %v, but it must hold a uint32", kv.Key, kv.ValueType)
+				}
+				if ag = kv.ValueUint32(); ag == 0 {
+					return fmt.Errorf("metadata key %q holds 0, but it must be positive", kv.Key)
+				}
+				// llama.cpp refuses an alignment that is not a power of 2, see
+				// https://github.com/ggml-org/llama.cpp/blob/8e23278c7c36f4429fb237467d50e2935a91e655/ggml/src/gguf.cpp#L614-L618.
+				if ag&(ag-1) != 0 {
+					return fmt.Errorf("metadata key %q holds %d, but it must be a power of 2", kv.Key, ag)
+				}
+			}
 			if total > 1 {
 				switch kv.Key {
 				case "split.count":
@@ -480,9 +480,10 @@ func (gf *GGUFFile) readShard(f _GGUFFileReadSeeker, o _GGUFReadOptions, index, 
 		// avoid preallocating with tensorCount (could be huge); start empty and append
 		gf.TensorInfos = make(GGUFTensorInfos, 0)
 	}
+	var tis GGUFTensorInfos
 	{
 		rd := _GGUFTensorInfoReader{_GGUFReader: rd}
-		tis := make(GGUFTensorInfos, 0)
+		tis = make(GGUFTensorInfos, 0)
 		for i := uint64(0); i < tensorCount; i++ {
 			ti, err := rd.Read()
 			if err != nil {
@@ -501,24 +502,20 @@ func (gf *GGUFFile) readShard(f _GGUFFileReadSeeker, o _GGUFReadOptions, index, 
 	// padding
 	var padding int64
 	{
-		// The global alignment to use, as described above.
-		// This can vary to allow for different alignment schemes, but it must be a multiple of 8.
-		// Some writers may not write the alignment.
-		// If the alignment is not specified, assume it is 32.
-		var ag uint32 = 32
-		if v, ok := gf.Header.MetadataKV.Get("general.alignment"); ok {
-			if v.ValueType != GGUFMetadataValueTypeUint32 {
-				return fmt.Errorf("metadata key %q holds a %v, but it must hold a uint32", "general.alignment", v.ValueType)
-			}
-			if ag = v.ValueUint32(); ag == 0 {
-				return fmt.Errorf("metadata key %q holds 0, but it must be positive", "general.alignment")
-			}
-		}
+		// ag is this shard's general.alignment, read with its metadata above.
+		// llama.cpp pads the data section only for a shard that holds tensors, see
+		// https://github.com/ggml-org/llama.cpp/blob/8e23278c7c36f4429fb237467d50e2935a91e655/ggml/src/gguf.cpp#L768-L773.
+		// A shard without tensors has no data section, and the padding it would
+		// need is not in it: padding it anyway puts the offset past the end of
+		// the file. llama.cpp's vocabulary-only files are written this way.
+		//
 		// A header that already ends on the alignment boundary needs no
 		// padding. Without the outer modulo this adds a whole alignment
 		// block, putting TensorDataStartOffset past where the data starts
 		// and understating ModelSize by the same amount.
-		padding = (int64(ag) - pds%int64(ag)) % int64(ag)
+		if tensorCount > 0 {
+			padding = (int64(ag) - pds%int64(ag)) % int64(ag)
+		}
 	}
 	if total == 1 {
 		gf.Padding = padding
@@ -531,6 +528,30 @@ func (gf *GGUFFile) readShard(f _GGUFFileReadSeeker, o _GGUFReadOptions, index, 
 		gf.TensorDataStartOffset = tensorDataStartOffset
 	}
 	gf.SplitTensorDataStartOffsets = append(gf.SplitTensorDataStartOffsets, tensorDataStartOffset)
+
+	// The data section lies within the shard. A shard that holds tensors
+	// declares its padding, so an offset past the end means the file was not
+	// written as its header says. A shard without tensors gets no padding and
+	// ends at its offset.
+	if tensorCount > 0 && tensorDataStartOffset > f.Size {
+		return fmt.Errorf("tensor data starts at %d but the shard ends at %d", tensorDataStartOffset, f.Size)
+	}
+
+	// tensor data consistency
+	//
+	// A tensor type identifies a block layout. A file written with a different
+	// layout under the same type id declares tensors whose bytes the file cannot
+	// hold, and llama.cpp refuses it with "failed to read tensor data", see
+	// https://github.com/ggml-org/llama.cpp/blob/8e23278c7c36f4429fb237467d50e2935a91e655/ggml/src/gguf.cpp#L777-L806.
+	// Reporting such a file as parsed tells a caller it can load something it
+	// cannot. Checked per shard, since each shard accounts for its own tensors.
+	where := "the header"
+	if total > 1 {
+		where = fmt.Sprintf("the header of shard %d of %d", index+1, total)
+	}
+	if held, want := f.Size-tensorDataStartOffset, tis.Bytes(); want > uint64(held) {
+		return fmt.Errorf("tensor data needs %d bytes but only %d follow %s", want, held, where)
+	}
 
 	// size
 	size := GGUFBytesScalar(f.Size)
@@ -589,6 +610,7 @@ func (gf *GGUFFile) validateMetadata() error {
 	const (
 		hasVisionEncoderKey = "clip.has_vision_encoder"
 		scaleFactorKey      = "clip.vision.projector.scale_factor"
+		patchSizeKey        = "clip.vision.patch_size"
 	)
 	if isClip {
 		// The architecture reader reads every one of these keys that is present,
@@ -615,6 +637,15 @@ func (gf *GGUFFile) validateMetadata() error {
 					return fmt.Errorf("the vision projector declares no %q, and llama.cpp cannot load it", key)
 				}
 			}
+			// llama.cpp refuses a patch size of 0 or of 65536 and above when it
+			// loads a vision projector, and the estimate divides the image size
+			// by it, see
+			// https://github.com/ggml-org/llama.cpp/blob/5d7bb89f4719243dc52fe387bcb67c3518256565/tools/mtmd/mtmd-model.cpp#L1397-L1398.
+			if v, ok := gf.Header.MetadataKV.Get(patchSizeKey); ok {
+				if p := v.ValueUint32(); p == 0 || p >= 65536 {
+					return fmt.Errorf("the vision projector declares a patch size of %d, but llama.cpp requires 1 to 65535", p)
+				}
+			}
 		}
 	}
 
@@ -638,6 +669,54 @@ func (gf *GGUFFile) validateMetadata() error {
 	for _, key := range layerKeys {
 		if count, found := gf.Header.MetadataKV.Get(key); found && !validBlockCount(count) {
 			return fmt.Errorf("metadata key %q must hold a layer count between 0 and %d", key, maxSaneBlockCount)
+		}
+	}
+
+	// The keys the architecture readers consume must hold the type their
+	// accessors read, and a per-layer array must name every layer, as the
+	// llama.cpp loader requires, see
+	// https://github.com/ggml-org/llama.cpp/blob/5d7bb89f4719243dc52fe387bcb67c3518256565/src/llama-model-loader.cpp#L481-L484.
+	// A reader calls a strict accessor that panics on a mismatch, see
+	// GGUFMetadataKV.ValueUint32, so the file is refused here instead. The tables
+	// share their key names with the readers. Keys are checked in order so a file
+	// with several faults reports the same one every time.
+	var blockCount uint64
+	if v, ok := gf.Header.MetadataKV.Get(arch + "." + kvBlockCount); ok && validBlockCount(v) {
+		blockCount = ValueNumeric[uint64](v)
+	}
+	keys := make([]string, 0, len(_GGUFTransformerKeyTypeSpecs)+len(_GGUFClipKeyTypeSpecs)+len(_GGUFAdapterKeyTypeSpecs))
+	for suffix := range _GGUFTransformerKeyTypeSpecs {
+		keys = append(keys, arch+"."+suffix)
+	}
+	keys = append(keys, sortedKeys(_GGUFClipKeyTypeSpecs)...)
+	keys = append(keys, sortedKeys(_GGUFAdapterKeyTypeSpecs)...)
+	typed, _ := gf.Header.MetadataKV.Index(keys)
+	check := func(key string, spec metadataValueTypeSpec) error {
+		if v, ok := typed[key]; ok && !spec.accepts(v) {
+			return fmt.Errorf("metadata key %q holds a %v, but it must hold %s", key, v.ValueType, spec)
+		}
+		return nil
+	}
+	for _, suffix := range sortedKeys(_GGUFTransformerKeyTypeSpecs) {
+		key := arch + "." + suffix
+		if err := check(key, _GGUFTransformerKeyTypeSpecs[suffix]); err != nil {
+			return err
+		}
+		if _, perLayer := _GGUFPerLayerArrayKeys[suffix]; perLayer {
+			if v, ok := typed[key]; ok && v.ValueType == GGUFMetadataValueTypeArray && v.ValueArray().Len != blockCount {
+				return fmt.Errorf("metadata key %q holds %d values but the file declares %d layers, and llama.cpp requires one per layer",
+					key, v.ValueArray().Len, blockCount)
+			}
+		}
+	}
+	for _, key := range sortedKeys(_GGUFClipKeyTypeSpecs) {
+		if err := check(key, _GGUFClipKeyTypeSpecs[key]); err != nil {
+			return err
+		}
+	}
+	for _, key := range sortedKeys(_GGUFAdapterKeyTypeSpecs) {
+		if err := check(key, _GGUFAdapterKeyTypeSpecs[key]); err != nil {
+			return err
 		}
 	}
 	for _, key := range []string{"tokenizer.ggml.tokens", "tokenizer.ggml.merges", "tokenizer.ggml.added_tokens"} {
@@ -1101,6 +1180,25 @@ func (ti GGUFTensorInfo) Get(name string) (info GGUFTensorInfo, found bool) {
 // GetFileType returns the GGUFFileType.
 func (ti GGUFTensorInfo) GetFileType() GGUFFileType {
 	return GetFileType(map[GGMLType]int{ti.Type: 1})
+}
+
+// dim returns the i-th dimension, or 1 past the declared rank, which is the
+// value ggml gives a tensor's unused ne[] entries.
+func (ti GGUFTensorInfo) dim(i int) uint64 {
+	if i < len(ti.Dimensions) {
+		return ti.Dimensions[i]
+	}
+	return 1
+}
+
+// sortedKeys returns the map's keys in order.
+func sortedKeys[V any](m map[string]V) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	slices.Sort(ks)
+	return ks
 }
 
 // Match returns true if the name of the GGUFTensorInfo matches the given regex.
@@ -1896,7 +1994,7 @@ func (rd _GGUFReader) ReadArray(key string) (v GGUFMetadataKVArrayValue, err err
 	if !rd.o.SkipLargeMetadata ||
 		stringx.HasSuffixes(key,
 			".feed_forward_length", ".attention.head_count", ".attention.head_count_kv",
-			".attention.sliding_window", ".attention.sliding_window_pattern") {
+			".attention.sliding_window", ".attention.sliding_window_pattern", ".expert_used_count") {
 		if err := rd.budget.reserve(v.Len, 32); err != nil {
 			return v, err
 		}

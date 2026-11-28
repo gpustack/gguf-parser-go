@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"os"
 	"strings"
@@ -684,6 +685,23 @@ func TestParseGGUFFile_InvalidSplitTensorsCount(t *testing.T) {
 // vision metadata, in the order llama.cpp's loader reads it.
 func writeProjectorGGUF(t *testing.T, kvs []GGUFMetadataKV) string {
 	t.Helper()
+	b := projectorGGUFBytes(kvs)
+
+	tmp, err := os.CreateTemp("", "gguf_projector_*.gguf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(tmp.Name()) })
+	if _, err := tmp.Write(b); err != nil {
+		t.Fatal(err)
+	}
+	_ = tmp.Close()
+	return tmp.Name()
+}
+
+// projectorGGUFBytes encodes a GGUF v3 file with the metadata and no tensors.
+// An unsupported value type is a programming error in the caller.
+func projectorGGUFBytes(kvs []GGUFMetadataKV) []byte {
 	bo := binary.LittleEndian
 	var b []byte
 	u32 := func(v uint32) { x := make([]byte, 4); bo.PutUint32(x, v); b = append(b, x...) }
@@ -708,21 +726,36 @@ func writeProjectorGGUF(t *testing.T, kvs []GGUFMetadataKV) string {
 			}
 		case uint32:
 			u32(v)
+		case uint64:
+			u64(v)
+		case int32:
+			u32(uint32(v))
+		case float32:
+			u32(math.Float32bits(v))
+		case GGUFMetadataKVArrayValue:
+			u32(uint32(v.Type))
+			u64(uint64(len(v.Array)))
+			for _, item := range v.Array {
+				switch item := item.(type) {
+				case uint64:
+					u64(item)
+				case bool:
+					if item {
+						b = append(b, 1)
+					} else {
+						b = append(b, 0)
+					}
+				case string:
+					str(item)
+				default:
+					panic(fmt.Sprintf("unsupported array item %T", item))
+				}
+			}
 		default:
-			t.Fatalf("unsupported value %T", kv.Value)
+			panic(fmt.Sprintf("unsupported value %T", kv.Value))
 		}
 	}
-
-	tmp, err := os.CreateTemp("", "gguf_projector_*.gguf")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Remove(tmp.Name()) })
-	if _, err := tmp.Write(b); err != nil {
-		t.Fatal(err)
-	}
-	_ = tmp.Close()
-	return tmp.Name()
+	return b
 }
 
 func TestParseGGUFFile_ProjectorHyperparameters(t *testing.T) {

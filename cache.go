@@ -26,7 +26,10 @@ func (o _GGUFReadOptions) parsedFileCache(source string) GGUFFileCache {
 	}
 	// Cache hits must satisfy the same read limits and metadata mode as fresh reads.
 	limits := fmt.Sprintf("%d-%d", o.metadataBudget(), o.remoteShardLimit())
-	path := filepath.Join(o.CachePath, "v2", source, limits)
+	// v3: an entry written before validateMetadata covered the architecture
+	// readers can hold a file that now fails validation, so v2 entries are not
+	// served. Bump the version whenever what a parsed file must satisfy changes.
+	path := filepath.Join(o.CachePath, "v3", source, limits)
 	if o.SkipLargeMetadata {
 		path = filepath.Join(path, "brief")
 	}

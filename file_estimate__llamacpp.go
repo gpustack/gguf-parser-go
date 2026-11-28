@@ -1752,14 +1752,14 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 			}
 		case "resampler":
 			if ti, ok := gf.TensorInfos.Get("resampler.query"); ok {
-				nPatches = ti.Dimensions[1]
+				nPatches = ti.dim(1)
 				projectionDim = ti.Dimensions[0]
 			}
 		case "adapter":
 			nPatches /= 4
 			nPatches += 2
 			if ti, ok := gf.TensorInfos.Get("adapter.linear.dense_4h_to_h.weight"); ok {
-				projectionDim = ti.Dimensions[1]
+				projectionDim = ti.dim(1)
 			}
 		case "qwen2vl_merger", "qwen2.5vl_merger", "qwen2.5o":
 			nSizePatch := 2 * uint64(a.ClipVisionPatchSize)
@@ -1792,7 +1792,7 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 		case "idefics3", "llama4":
 			nPatches /= uint64(a.ClipVisionProjectorScaleFactor) * uint64(a.ClipVisionProjectorScaleFactor)
 			if ti, ok := gf.TensorInfos.Get("mm.model.fc.weight"); ok {
-				projectionDim = ti.Dimensions[1]
+				projectionDim = ti.dim(1)
 			}
 		case "pixtral":
 			heightPatchSize := heightMaxSize / uint64(a.ClipVisionPatchSize)
@@ -1810,7 +1810,7 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 		case "internvl":
 			nPatches /= uint64(a.ClipVisionProjectorScaleFactor) * uint64(a.ClipVisionProjectorScaleFactor)
 			if ti, ok := gf.TensorInfos.Get("mm.model.mlp.3.weight"); ok {
-				projectionDim = ti.Dimensions[1]
+				projectionDim = ti.dim(1)
 			}
 		case "gemma3nv":
 			// MobileNetV5 is a convolutional encoder that always outputs a fixed 16x16 token grid
@@ -1975,7 +1975,7 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 		var projectionDim uint64 // NB(thxCode): do not sure if there is the correct name.
 		{
 			if ti, ok := gf.TensorInfos.Get("a.position_embd.weight"); ok {
-				projectionDim = ti.Dimensions[1]
+				projectionDim = ti.dim(1)
 			}
 		}
 
