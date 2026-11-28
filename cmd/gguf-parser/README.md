@@ -12,7 +12,7 @@ See [GGUF Parser detail introduction](https://github.com/gpustack/gguf-parser-go
 ```shell
 $ gguf-parser --help
 NAME:
-   gguf-parser - Review/Check GGUF files and estimate the memory usage.
+   gguf-parser - Review/Check GGUF files and estimate the memory usage and provide optimization suggestions.
 
 USAGE:
    gguf-parser [GLOBAL OPTIONS]
@@ -169,6 +169,13 @@ GLOBAL OPTIONS:
 - `MS_TOKEN`: The ModelScope token, see [ModelScope token](https://modelscope.cn/my/myaccesstoken).
 
 ## GGUF File Compatibility
+
+**Since v0.28.5**, the parser checks the type of every architecture key the readers consume, including the
+per-architecture, `clip.*`, and `adapter.*` keys, and refuses a mistyped key at parse time instead of failing in
+a reader. A per-layer array such as `attention.head_count` or `feed_forward_length` must hold exactly `block_count`
+values, `general.alignment` must be a power of 2, and `clip.vision.patch_size` must be from 1 to 65535.
+Each shard that holds tensors must have its data offset inside the shard and enough bytes after it for its tensors,
+checked per shard for split files too. A shard without tensors gets no padding, so its padding and model size report 0.
 
 **Since v0.28.4**, the parser checks the active architecture’s layer count against a limit of 4,096 and reads one shard at a time.
 A remote parse accepts up to 2,048 shards and uses a five-minute deadline by default.
