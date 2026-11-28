@@ -591,7 +591,7 @@ func (gf *GGUFFile) diffuserArchitecture() (ga GGUFArchitecture) {
 		if ti.Dimensions[0] == 1024 {
 			ga.DiffusionArchitecture = "Stable Diffusion 2.x"
 		}
-		if ti, ok := tis[sdInPaintFeatureKey]; ok && ti.Dimensions[2] == 9 {
+		if ti, ok := tis[sdInPaintFeatureKey]; ok && ti.dim(2) == 9 {
 			ga.DiffusionArchitecture += " InPaint"
 		}
 	} else if ti, ok := tis[sdKey2]; ok {
@@ -599,7 +599,7 @@ func (gf *GGUFFile) diffuserArchitecture() (ga GGUFArchitecture) {
 		if ti.Dimensions[0] == 1024 {
 			ga.DiffusionArchitecture = "Stable Diffusion 2.x"
 		}
-		if ti, ok := tis[sdInPaintFeatureKey2]; ok && ti.Dimensions[2] == 9 {
+		if ti, ok := tis[sdInPaintFeatureKey2]; ok && ti.dim(2) == 9 {
 			ga.DiffusionArchitecture += " InPaint"
 		}
 	} else if _, ok := tis[sdXlKey]; ok {
@@ -607,7 +607,7 @@ func (gf *GGUFFile) diffuserArchitecture() (ga GGUFArchitecture) {
 		if _, ok = tis[sdXlRefinerKey]; ok {
 			ga.DiffusionArchitecture = "Stable Diffusion XL Refiner"
 		}
-		if ti, ok := tis[sdInPaintFeatureKey]; ok && ti.Dimensions[2] == 9 {
+		if ti, ok := tis[sdInPaintFeatureKey]; ok && ti.dim(2) == 9 {
 			ga.DiffusionArchitecture += " InPaint"
 		}
 	} else if _, ok := tis[sdXlKey2]; ok {
@@ -615,7 +615,7 @@ func (gf *GGUFFile) diffuserArchitecture() (ga GGUFArchitecture) {
 		if _, ok = tis[sdXlRefinerKey2]; ok {
 			ga.DiffusionArchitecture = "Stable Diffusion XL Refiner"
 		}
-		if ti, ok := tis[sdInPaintFeatureKey2]; ok && ti.Dimensions[2] == 9 {
+		if ti, ok := tis[sdInPaintFeatureKey2]; ok && ti.dim(2) == 9 {
 			ga.DiffusionArchitecture += " InPaint"
 		}
 	} else if _, ok := tis[sd3Key]; ok {
@@ -1023,72 +1023,305 @@ var swaPatternDefaults = map[string]struct {
 	"smallthinker":    {period: 4, denseFirst: true, window: 4096},
 }
 
+// kv<Name> are the per-architecture metadata key suffixes the transformer
+// reader consumes. The reader composes each with the architecture name, and
+// _GGUFTransformerKeyTypeSpecs says what type each must hold. A key the reader
+// reads through a strict accessor needs both, or a file that mistypes it
+// panics the reader instead of failing the parse.
+const (
+	kvContextLength                    = "context_length"
+	kvEmbeddingLength                  = "embedding_length"
+	kvBlockCount                       = "block_count"
+	kvFeedForwardLength                = "feed_forward_length"
+	kvExpertFeedForwardLength          = "expert_feed_forward_length"
+	kvExpertSharedFeedForwardLength    = "expert_shared_feed_forward_length"
+	kvExpertCount                      = "expert_count"
+	kvExpertUsedCount                  = "expert_used_count"
+	kvExpertSharedCount                = "expert_shared_count"
+	kvAttentionHeadCount               = "attention.head_count"
+	kvAttentionHeadCountKV             = "attention.head_count_kv"
+	kvAttentionSlidingWindow           = "attention.sliding_window"
+	kvAttentionSlidingWindowPattern    = "attention.sliding_window_pattern"
+	kvAttentionKeyLengthSWA            = "attention.key_length_swa"
+	kvAttentionValueLengthSWA          = "attention.value_length_swa"
+	kvAttentionSharedKVLayers          = "attention.shared_kv_layers"
+	kvNextNPredictLayers               = "nextn_predict_layers"
+	kvAttentionMaxALiBIBias            = "attention.max_alibi_bias"
+	kvAttentionMaxALiBIBias2           = "attention.alibi_bias_max"
+	kvAttentionClampKQV                = "attention.clamp_kqv"
+	kvAttentionClampKQV2               = "attention.clip_kqv"
+	kvAttentionLayerNormEpsilon        = "attention.layer_norm_epsilon"
+	kvAttentionLayerNormRMSEpsilon     = "attention.layer_norm_rms_epsilon"
+	kvAttentionQueryLORARank           = "attention.q_lora_rank"
+	kvAttentionKeyValueLORARank        = "attention.kv_lora_rank"
+	kvAttentionKeyLength               = "attention.key_length"
+	kvAttentionKeyLengthMLA            = "attention.key_length_mla"
+	kvAttentionValueLength             = "attention.value_length"
+	kvAttentionValueLengthMLA          = "attention.value_length_mla"
+	kvAttentionCausal                  = "attention.causal"
+	kvRoPEDimensionCount               = "rope.dimension_count"
+	kvRoPEFrequencyBase                = "rope.freq_base"
+	kvRoPEFrequencyScale               = "rope.freq_scale"
+	kvRoPEScaleLinear                  = "rope.scale_linear"
+	kvRoPEScalingType                  = "rope.scaling.type"
+	kvRoPEScalingFactor                = "rope.scaling.factor"
+	kvRoPEScalingOriginalContextLength = "rope.scaling.original_context_length"
+	kvRoPEScalingFinetuned             = "rope.scaling.finetuned"
+	kvPoolingType                      = "pooling_type"
+	kvDecisionType                     = "decision.type"
+	kvFullAttentionInterval            = "full_attention_interval"
+	kvSSMConvolutionKernel             = "ssm.conv_kernel"
+	kvSSMInnerSize                     = "ssm.inner_size"
+	kvSSMStateSize                     = "ssm.state_size"
+	kvSSMTimeStepRank                  = "ssm.time_step_rank"
+	kvSSMGroupCount                    = "ssm.group_count"
+	kvShortConvLCache                  = "shortconv.l_cache"
+	kvKDAHeadDim                       = "kda.head_dim"
+	kvRWKVHeadSize                     = "wkv.head_size"
+	kvRWKVRescaleEveryNLayers          = "rescale_every_n_layers"
+	kvRWKVTimeMixExtraDimension        = "time_mix_extra_dim"
+	kvRWKVTimeDecayExtraDimension      = "time_decay_extra_dim"
+	kvRWKVTokenShiftCount              = "token_shift_count"
+	kvVocabularyLength                 = "vocab_size"
+)
+
+// metadataValueTypeSpec is what an architecture reader accepts for one key.
+type metadataValueTypeSpec uint8
+
+const (
+	metadataValueNumeric      metadataValueTypeSpec = iota + 1 // a scalar of any numeric type, see ValueNumeric.
+	metadataValueUint32                                        // exactly a uint32, see GGUFMetadataKV.ValueUint32.
+	metadataValueBool                                          // exactly a bool, see GGUFMetadataKV.ValueBool.
+	metadataValueString                                        // exactly a string, see GGUFMetadataKV.ValueString.
+	metadataValueNumericArray                                  // a numeric scalar or an array of numeric elements, see ValuesNumeric.
+	metadataValueAnyArray                                      // a numeric scalar or an array of any element type.
+)
+
+func (s metadataValueTypeSpec) String() string {
+	switch s {
+	case metadataValueNumeric:
+		return "a number"
+	case metadataValueUint32:
+		return "a uint32"
+	case metadataValueBool:
+		return "a bool"
+	case metadataValueString:
+		return "a string"
+	case metadataValueNumericArray:
+		return "a number or an array of numbers"
+	case metadataValueAnyArray:
+		return "a number or an array"
+	}
+	return "an unsupported type"
+}
+
+// accepts reports whether the reader's accessor for this spec reads v without
+// panicking.
+func (s metadataValueTypeSpec) accepts(v GGUFMetadataKV) bool {
+	switch s {
+	case metadataValueNumeric:
+		return v.ValueType.IsNumeric()
+	case metadataValueUint32:
+		return v.ValueType == GGUFMetadataValueTypeUint32
+	case metadataValueBool:
+		return v.ValueType == GGUFMetadataValueTypeBool
+	case metadataValueString:
+		return v.ValueType == GGUFMetadataValueTypeString
+	case metadataValueNumericArray:
+		if v.ValueType == GGUFMetadataValueTypeArray {
+			return v.ValueArray().Type.IsNumeric()
+		}
+		return v.ValueType.IsNumeric()
+	case metadataValueAnyArray:
+		return v.ValueType.IsNumeric() || v.ValueType == GGUFMetadataValueTypeArray
+	}
+	return false
+}
+
+// _GGUFTransformerKeyTypeSpecs lists the per-architecture keys the transformer
+// reader reads through a strict accessor, by suffix. decision.type is read
+// behind its own type check and reads as no decision head when mistyped, so
+// it is absent. Extension keys a reader never reads keep their own semantics.
+var _GGUFTransformerKeyTypeSpecs = map[string]metadataValueTypeSpec{
+	kvContextLength:                    metadataValueNumeric,
+	kvEmbeddingLength:                  metadataValueNumeric,
+	kvBlockCount:                       metadataValueNumeric,
+	kvFeedForwardLength:                metadataValueNumericArray,
+	kvExpertFeedForwardLength:          metadataValueNumeric,
+	kvExpertSharedFeedForwardLength:    metadataValueNumeric,
+	kvExpertCount:                      metadataValueNumeric,
+	kvExpertUsedCount:                  metadataValueNumericArray,
+	kvExpertSharedCount:                metadataValueNumeric,
+	kvAttentionHeadCount:               metadataValueNumericArray,
+	kvAttentionHeadCountKV:             metadataValueNumericArray,
+	kvAttentionSlidingWindow:           metadataValueNumericArray,
+	kvAttentionSlidingWindowPattern:    metadataValueAnyArray,
+	kvAttentionKeyLengthSWA:            metadataValueNumeric,
+	kvAttentionValueLengthSWA:          metadataValueNumeric,
+	kvAttentionSharedKVLayers:          metadataValueNumeric,
+	kvNextNPredictLayers:               metadataValueNumeric,
+	kvAttentionMaxALiBIBias:            metadataValueNumeric,
+	kvAttentionMaxALiBIBias2:           metadataValueNumeric,
+	kvAttentionClampKQV:                metadataValueNumeric,
+	kvAttentionClampKQV2:               metadataValueNumeric,
+	kvAttentionLayerNormEpsilon:        metadataValueNumeric,
+	kvAttentionLayerNormRMSEpsilon:     metadataValueNumeric,
+	kvAttentionQueryLORARank:           metadataValueNumeric,
+	kvAttentionKeyValueLORARank:        metadataValueNumeric,
+	kvAttentionKeyLength:               metadataValueNumeric,
+	kvAttentionKeyLengthMLA:            metadataValueNumeric,
+	kvAttentionValueLength:             metadataValueNumeric,
+	kvAttentionValueLengthMLA:          metadataValueNumeric,
+	kvAttentionCausal:                  metadataValueBool,
+	kvRoPEDimensionCount:               metadataValueNumeric,
+	kvRoPEFrequencyBase:                metadataValueNumeric,
+	kvRoPEFrequencyScale:               metadataValueNumeric,
+	kvRoPEScaleLinear:                  metadataValueNumeric,
+	kvRoPEScalingType:                  metadataValueString,
+	kvRoPEScalingFactor:                metadataValueNumeric,
+	kvRoPEScalingOriginalContextLength: metadataValueNumeric,
+	kvRoPEScalingFinetuned:             metadataValueBool,
+	kvPoolingType:                      metadataValueUint32,
+	kvFullAttentionInterval:            metadataValueNumeric,
+	kvSSMConvolutionKernel:             metadataValueNumeric,
+	kvSSMInnerSize:                     metadataValueNumeric,
+	kvSSMStateSize:                     metadataValueNumeric,
+	kvSSMTimeStepRank:                  metadataValueNumeric,
+	kvSSMGroupCount:                    metadataValueNumeric,
+	kvShortConvLCache:                  metadataValueNumeric,
+	kvKDAHeadDim:                       metadataValueNumeric,
+	kvRWKVHeadSize:                     metadataValueNumeric,
+	kvRWKVRescaleEveryNLayers:          metadataValueNumeric,
+	kvRWKVTimeMixExtraDimension:        metadataValueNumeric,
+	kvRWKVTimeDecayExtraDimension:      metadataValueNumeric,
+	kvRWKVTokenShiftCount:              metadataValueNumeric,
+	kvVocabularyLength:                 metadataValueNumeric,
+}
+
+// _GGUFPerLayerArrayKeys are the per-architecture keys llama.cpp reads through
+// get_key_or_arr, which refuses an array whose length differs from the layer
+// count, see
+// https://github.com/ggml-org/llama.cpp/blob/5d7bb89f4719243dc52fe387bcb67c3518256565/src/llama-model.cpp#L1607,L1671-L1680.
+// validateMetadata holds each to that rule. attention.sliding_window is read
+// as a scalar there, so an array of any length stays the reader's to take the
+// first element of.
+var _GGUFPerLayerArrayKeys = map[string]struct{}{
+	kvFeedForwardLength:    {},
+	kvAttentionHeadCount:   {},
+	kvAttentionHeadCountKV: {},
+	kvExpertUsedCount:      {},
+}
+
+// _GGUFClipKeyTypeSpecs lists the keys the clip reader consumes. The four
+// projector type keys are read through the same accessor, so each must hold a
+// string. clip.has_vision_encoder, clip.vision.projector.scale_factor,
+// clip.vision.image_size and clip.vision.patch_size carry their own checks in
+// validateMetadata, which also require a uint32.
+var _GGUFClipKeyTypeSpecs = map[string]metadataValueTypeSpec{
+	"clip.projector_type":                      metadataValueString,
+	"clip.vision.projector_type":               metadataValueString,
+	"clip.audio.projector_type":                metadataValueString,
+	"clip.gen.audio.projector_type":            metadataValueString,
+	"clip.has_llava_projector":                 metadataValueBool,
+	"clip.has_minicpmv_projector":              metadataValueBool,
+	"clip.minicpmv_version":                    metadataValueNumeric,
+	"clip.minicpmv_query_num":                  metadataValueNumeric,
+	"clip.has_glm_projector":                   metadataValueBool,
+	"clip.has_qwen2vl_merger":                  metadataValueBool,
+	"clip.has_audio_encoder":                   metadataValueBool,
+	"clip.vision.embedding_length":             metadataValueNumeric,
+	"clip.vision.block_count":                  metadataValueNumeric,
+	"clip.vision.feed_forward_length":          metadataValueNumericArray,
+	"clip.vision.attention.head_count":         metadataValueNumeric,
+	"clip.vision.attention.layer_norm_epsilon": metadataValueNumeric,
+	"clip.vision.projection_dim":               metadataValueNumeric,
+	"clip.vision.mm_patch_merge_type":          metadataValueString,
+	"clip.vision.spatial_merge_size":           metadataValueNumeric,
+	"clip.vision.n_wa_pattern":                 metadataValueNumeric,
+	"clip.audio.embedding_length":              metadataValueNumeric,
+	"clip.audio.block_count":                   metadataValueNumeric,
+	"clip.audio.feed_forward_length":           metadataValueNumericArray,
+	"clip.audio.attention.head_count":          metadataValueNumeric,
+	"clip.audio.attention.layer_norm_epsilon":  metadataValueNumeric,
+	"clip.audio.projection_dim":                metadataValueNumeric,
+	"clip.audio.projector.stack_factor":        metadataValueNumeric,
+	"clip.audio.num_mel_bins":                  metadataValueNumeric,
+}
+
+// _GGUFAdapterKeyTypeSpecs lists the keys the adapter reader consumes.
+var _GGUFAdapterKeyTypeSpecs = map[string]metadataValueTypeSpec{
+	"adapter.type":                       metadataValueString,
+	"adapter.lora.alpha":                 metadataValueNumeric,
+	"adapter.control_vector.layer_count": metadataValueNumeric,
+	"control_vector.layer_count":         metadataValueNumeric,
+}
+
 func (gf *GGUFFile) transformerArchitecture(arch string) (ga GGUFArchitecture) {
 	var (
-		contextLengthKey     = arch + ".context_length"
-		embeddingLengthKey   = arch + ".embedding_length"
-		blockCountKey        = arch + ".block_count"
-		feedForwardLengthKey = arch + ".feed_forward_length"
+		contextLengthKey     = arch + "." + kvContextLength
+		embeddingLengthKey   = arch + "." + kvEmbeddingLength
+		blockCountKey        = arch + "." + kvBlockCount
+		feedForwardLengthKey = arch + "." + kvFeedForwardLength
 
-		expertFeedForwardLengthKey       = arch + ".expert_feed_forward_length"
-		expertSharedFeedForwardLengthKey = arch + ".expert_shared_feed_forward_length"
-		expertCountKey                   = arch + ".expert_count"
-		expertUsedCountKey               = arch + ".expert_used_count"
-		expertSharedCountKey             = arch + ".expert_shared_count"
+		expertFeedForwardLengthKey       = arch + "." + kvExpertFeedForwardLength
+		expertSharedFeedForwardLengthKey = arch + "." + kvExpertSharedFeedForwardLength
+		expertCountKey                   = arch + "." + kvExpertCount
+		expertUsedCountKey               = arch + "." + kvExpertUsedCount
+		expertSharedCountKey             = arch + "." + kvExpertSharedCount
 
-		attentionHeadCountKey            = arch + ".attention.head_count"
-		attentionHeadCountKVKey          = arch + ".attention.head_count_kv"
-		attentionSlidingWindowKey        = arch + ".attention.sliding_window"
-		attentionSlidingWindowPatternKey = arch + ".attention.sliding_window_pattern"
-		attentionKeyLengthSWAKey         = arch + ".attention.key_length_swa"
-		attentionValueLengthSWAKey       = arch + ".attention.value_length_swa"
-		attentionSharedKVLayersKey       = arch + ".attention.shared_kv_layers"
-		nextNPredictLayersKey            = arch + ".nextn_predict_layers"
-		attentionMaxALiBIBiasKey         = arch + ".attention.max_alibi_bias"
-		attentionMaxALiBIBiasKey2        = arch + ".attention.alibi_bias_max"
-		attentionClampKQVKey             = arch + ".attention.clamp_kqv"
-		attentionClampKQVKey2            = arch + ".attention.clip_kqv"
-		attentionLayerNormEpsilonKey     = arch + ".attention.layer_norm_epsilon"
-		attentionLayerNormRMSEpsilonKey  = arch + ".attention.layer_norm_rms_epsilon"
-		attentionQueryLORARankKey        = arch + ".attention.q_lora_rank"
-		attentionKeyValueLORARankKey     = arch + ".attention.kv_lora_rank"
-		attentionKeyLengthKey            = arch + ".attention.key_length"
-		attentionKeyLengthMLAKey         = arch + ".attention.key_length_mla"
-		attentionValueLengthKey          = arch + ".attention.value_length"
-		attentionValueLengthMLAKey       = arch + ".attention.value_length_mla"
-		attentionCausalKey               = arch + ".attention.causal"
+		attentionHeadCountKey            = arch + "." + kvAttentionHeadCount
+		attentionHeadCountKVKey          = arch + "." + kvAttentionHeadCountKV
+		attentionSlidingWindowKey        = arch + "." + kvAttentionSlidingWindow
+		attentionSlidingWindowPatternKey = arch + "." + kvAttentionSlidingWindowPattern
+		attentionKeyLengthSWAKey         = arch + "." + kvAttentionKeyLengthSWA
+		attentionValueLengthSWAKey       = arch + "." + kvAttentionValueLengthSWA
+		attentionSharedKVLayersKey       = arch + "." + kvAttentionSharedKVLayers
+		nextNPredictLayersKey            = arch + "." + kvNextNPredictLayers
+		attentionMaxALiBIBiasKey         = arch + "." + kvAttentionMaxALiBIBias
+		attentionMaxALiBIBiasKey2        = arch + "." + kvAttentionMaxALiBIBias2
+		attentionClampKQVKey             = arch + "." + kvAttentionClampKQV
+		attentionClampKQVKey2            = arch + "." + kvAttentionClampKQV2
+		attentionLayerNormEpsilonKey     = arch + "." + kvAttentionLayerNormEpsilon
+		attentionLayerNormRMSEpsilonKey  = arch + "." + kvAttentionLayerNormRMSEpsilon
+		attentionQueryLORARankKey        = arch + "." + kvAttentionQueryLORARank
+		attentionKeyValueLORARankKey     = arch + "." + kvAttentionKeyValueLORARank
+		attentionKeyLengthKey            = arch + "." + kvAttentionKeyLength
+		attentionKeyLengthMLAKey         = arch + "." + kvAttentionKeyLengthMLA
+		attentionValueLengthKey          = arch + "." + kvAttentionValueLength
+		attentionValueLengthMLAKey       = arch + "." + kvAttentionValueLengthMLA
+		attentionCausalKey               = arch + "." + kvAttentionCausal
 
-		ropeDimensionCountKey         = arch + ".rope.dimension_count"
-		ropeFrequencyBaseKey          = arch + ".rope.freq_base"
-		ropeFrequencyScaleKey         = arch + ".rope.freq_scale"
-		ropeScaleLinearKey            = arch + ".rope.scale_linear"
-		ropeScalingTypeKey            = arch + ".rope.scaling.type"
-		ropeScalingFactorKey          = arch + ".rope.scaling.factor"
-		ropeScalingOriginalContextKey = arch + ".rope.scaling.original_context_length" // uint32 maybe
-		ropeScalingFinetunedKey       = arch + ".rope.scaling.finetuned"
+		ropeDimensionCountKey         = arch + "." + kvRoPEDimensionCount
+		ropeFrequencyBaseKey          = arch + "." + kvRoPEFrequencyBase
+		ropeFrequencyScaleKey         = arch + "." + kvRoPEFrequencyScale
+		ropeScaleLinearKey            = arch + "." + kvRoPEScaleLinear
+		ropeScalingTypeKey            = arch + "." + kvRoPEScalingType
+		ropeScalingFactorKey          = arch + "." + kvRoPEScalingFactor
+		ropeScalingOriginalContextKey = arch + "." + kvRoPEScalingOriginalContextLength
+		ropeScalingFinetunedKey       = arch + "." + kvRoPEScalingFinetuned
 
-		poolingTypeKey = arch + ".pooling_type"
+		poolingTypeKey = arch + "." + kvPoolingType
 
-		decisionTypeKey = arch + ".decision.type"
+		decisionTypeKey = arch + "." + kvDecisionType
 
-		fullAttentionIntervalKey = arch + ".full_attention_interval"
+		fullAttentionIntervalKey = arch + "." + kvFullAttentionInterval
 
-		ssmConvolutionKernelKey = arch + ".ssm.conv_kernel"
-		ssmInnerSizeKey         = arch + ".ssm.inner_size"
-		ssmStateSizeKey         = arch + ".ssm.state_size"
-		ssmTimeStepRankKey      = arch + ".ssm.time_step_rank"
-		ssmGroupCountKey        = arch + ".ssm.group_count"
+		ssmConvolutionKernelKey = arch + "." + kvSSMConvolutionKernel
+		ssmInnerSizeKey         = arch + "." + kvSSMInnerSize
+		ssmStateSizeKey         = arch + "." + kvSSMStateSize
+		ssmTimeStepRankKey      = arch + "." + kvSSMTimeStepRank
+		ssmGroupCountKey        = arch + "." + kvSSMGroupCount
 
-		shortConvLCacheKey = arch + ".shortconv.l_cache"
-		kdaHeadDimKey      = arch + ".kda.head_dim"
+		shortConvLCacheKey = arch + "." + kvShortConvLCache
+		kdaHeadDimKey      = arch + "." + kvKDAHeadDim
 
-		rwkvHeadSizeKey                = arch + ".wkv.head_size"
-		rwkvRescaleEveryNLayersKey     = arch + ".rescale_every_n_layers"
-		rwkvTimeMixExtraDimensionKey   = arch + ".time_mix_extra_dim"
-		rwkvTimeDecayExtraDimensionKey = arch + ".time_decay_extra_dim"
-		rwkvTokenShiftCountKey         = arch + ".token_shift_count"
+		rwkvHeadSizeKey                = arch + "." + kvRWKVHeadSize
+		rwkvRescaleEveryNLayersKey     = arch + "." + kvRWKVRescaleEveryNLayers
+		rwkvTimeMixExtraDimensionKey   = arch + "." + kvRWKVTimeMixExtraDimension
+		rwkvTimeDecayExtraDimensionKey = arch + "." + kvRWKVTimeDecayExtraDimension
+		rwkvTokenShiftCountKey         = arch + "." + kvRWKVTokenShiftCount
 
-		vocabularyLengthKey    = arch + ".vocab_size"
+		vocabularyLengthKey    = arch + "." + kvVocabularyLength
 		tokenizerGGMLTokensKey = "tokenizer.ggml.tokens"
 	)
 
@@ -1178,7 +1411,14 @@ func (gf *GGUFFile) transformerArchitecture(arch string) (ga GGUFArchitecture) {
 		ga.ExpertCount = ValueNumeric[uint32](v)
 	}
 	if v, ok := m[expertUsedCountKey]; ok {
-		ga.ExpertUsedCount = ValueNumeric[uint32](v)
+		if v.ValueType == GGUFMetadataValueTypeArray {
+			// llama.cpp reads one per layer; the first names the mixture every layer shares.
+			if used := ValuesNumeric[uint32](v.ValueArray()); len(used) > 0 {
+				ga.ExpertUsedCount = used[0]
+			}
+		} else {
+			ga.ExpertUsedCount = ValueNumeric[uint32](v)
+		}
 	}
 	if v, ok := m[expertSharedCountKey]; ok {
 		ga.ExpertSharedCount = ValueNumeric[uint32](v)
@@ -1192,7 +1432,10 @@ func (gf *GGUFFile) transformerArchitecture(arch string) (ga GGUFArchitecture) {
 
 	if v, ok := m[attentionHeadCountKey]; ok {
 		if v.ValueType == GGUFMetadataValueTypeArray {
-			ga.AttentionHeadCount = ValuesNumeric[uint64](v.ValueArray())[0]
+			// An empty array names no layer, so the key counts as absent.
+			if heads := ValuesNumeric[uint64](v.ValueArray()); len(heads) > 0 {
+				ga.AttentionHeadCount = heads[0]
+			}
 		} else {
 			ga.AttentionHeadCount = ValueNumeric[uint64](v)
 		}
@@ -1214,7 +1457,9 @@ func (gf *GGUFFile) transformerArchitecture(arch string) (ga GGUFArchitecture) {
 	ga.AttentionSlidingWindowPattern = 1
 	if v, ok := m[attentionSlidingWindowKey]; ok {
 		if v.ValueType == GGUFMetadataValueTypeArray {
-			ga.AttentionSlidingWindow = ValuesNumeric[uint64](v.ValueArray())[0]
+			if windows := ValuesNumeric[uint64](v.ValueArray()); len(windows) > 0 {
+				ga.AttentionSlidingWindow = windows[0]
+			}
 		} else {
 			ga.AttentionSlidingWindow = ValueNumeric[uint64](v)
 		}

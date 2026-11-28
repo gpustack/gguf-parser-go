@@ -46,6 +46,7 @@ resolve HuggingFace, ModelScope, and Ollama model references into parseable sour
 - `make lint` — goimports-reviser (import order std/general/company/project) plus `golangci-lint run --fix`, in both modules; tools are downloaded into `.sbin/`.
 - `make test` — `go test -v -failfast -race -cover` over the root module.
 - `make benchmark` — run `Benchmark*` with `-benchmem`.
+- `make fuzz` — fuzz `FuzzParseGGUFFile` for `FUZZTIME` (default 60s). The target drives every reader on what the parse accepts; a failing input lands in `testdata/fuzz/FuzzParseGGUFFile/` and must be committed with the fix that makes it pass.
 - `make build` (`make gguf-parser`) — cross-compile the CLI into `.dist/` for darwin/linux/windows.
 - `make package` — docker buildx image build (set `PACKAGE_PUBLISH=true` to push).
 - `make ci` — deps, generate, lint, test, build (the default target).

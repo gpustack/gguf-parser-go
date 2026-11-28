@@ -38,8 +38,9 @@ type decisionTestFileSpec struct {
 }
 
 // writeDecisionTestFile builds the described GGUF v3 file in a temporary file
-// and returns its path. The file holds a complete header and tensor infos but
-// no tensor data, which is all the parser and the estimator read.
+// and returns its path. The file holds a complete header, the tensor infos and
+// the zero-filled tensor data they declare, since the parser refuses a file
+// whose tensors it does not hold.
 func writeDecisionTestFile(t *testing.T, spec decisionTestFileSpec) string {
 	t.Helper()
 
@@ -76,14 +77,18 @@ func writeDecisionTestFile(t *testing.T, spec decisionTestFileSpec) string {
 		}
 		buf.Write(b)
 	}
+	tensorBytes := 0
 	writeTensor := func(name string, dims ...uint64) {
 		writeString(name)
 		writeUint32(uint32(len(dims)))
+		elements := uint64(1)
 		for _, dim := range dims {
 			writeUint64(dim)
+			elements *= dim
 		}
 		writeUint32(uint32(GGMLTypeF32))
 		writeUint64(0) // Offset, unused by the tests.
+		tensorBytes += int(elements) * 4
 	}
 
 	arch := spec.architecture
@@ -129,6 +134,11 @@ func writeDecisionTestFile(t *testing.T, spec decisionTestFileSpec) string {
 		writeTensor("cls.weight", 16, 2)
 		writeTensor("cls.bias", 2)
 	}
+	// The default alignment pads the data section, then the tensors follow.
+	for buf.Len()%32 != 0 {
+		buf.WriteByte(0)
+	}
+	buf.Write(make([]byte, tensorBytes))
 
 	path := t.TempDir() + "/decision_test.gguf"
 	require.NoError(t, os.WriteFile(path, buf.Bytes(), 0o600))
