@@ -670,18 +670,20 @@ func TestParseGGUFFile_SplitShards(t *testing.T) {
 	})
 }
 
-// TestGGUFFileCache_SkipsOlderEntries keeps an entry written before the readers
-// were validated at parse time out of reach.
+// TestGGUFFileCache_SkipsOlderEntries keeps entries written under earlier cache
+// versions out of reach when parse semantics change.
 func TestGGUFFileCache_SkipsOlderEntries(t *testing.T) {
 	o := _GGUFReadOptions{CachePath: t.TempDir()}
 	const url = "https://example.invalid/m.gguf"
 	limits := fmt.Sprintf("%d-%d", o.metadataBudget(), o.remoteShardLimit())
-	old := GGUFFileCache(filepath.Join(o.CachePath, "v2", "remote", limits))
 	entry := GGUFFile{TensorInfos: GGUFTensorInfos{{Name: "a"}}}
 	bs, err := json.Marshal(entry)
 	require.NoError(t, err)
-	require.NoError(t, os.MkdirAll(filepath.Dir(old.getKeyPath(url)), 0o755))
-	require.NoError(t, os.WriteFile(old.getKeyPath(url), bs, 0o644))
+	for _, ver := range []string{"v2", "v3"} {
+		old := GGUFFileCache(filepath.Join(o.CachePath, ver, "remote", limits))
+		require.NoError(t, os.MkdirAll(filepath.Dir(old.getKeyPath(url)), 0o755))
+		require.NoError(t, os.WriteFile(old.getKeyPath(url), bs, 0o644))
+	}
 
 	_, err = o.parsedFileCache("remote").Get(url, time.Hour)
 	require.ErrorIs(t, err, ErrGGUFFileCacheMissed)
