@@ -596,20 +596,94 @@ func TestParseGGUFFile_SplitShards(t *testing.T) {
 		assert.Equal(t, []int64{128, 96}, f.SplitTensorDataStartOffsets)
 		assert.Equal(t, []int64{30, 31}, f.SplitPaddings)
 	})
+	t.Run("retains metadata only from first shard", func(t *testing.T) {
+		firstKVs := []GGUFMetadataKV{
+			{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "llama"},
+			{Key: "tokenizer.chat_template", ValueType: GGUFMetadataValueTypeString, Value: "PRIMARY\n"},
+			{Key: "split.no", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(0)},
+			{Key: "split.count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(2)},
+			{Key: "split.tensors.count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(2)},
+		}
+		secondKVs := []GGUFMetadataKV{
+			{Key: "split.no", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1)},
+			{Key: "split.count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(2)},
+			{Key: "split.tensors.count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(2)},
+			{Key: "general.alignment", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(64)},
+			{Key: "tokenizer.chat_template", ValueType: GGUFMetadataValueTypeString, Value: "INJECTED\n"},
+			{Key: "custom.shard2", ValueType: GGUFMetadataValueTypeString, Value: "ignored"},
+		}
+		f, err := ParseGGUFFile(write(t, ggufBytes(firstKVs, one, 32, 4), ggufBytes(secondKVs, one, 64, 4)))
+		require.NoError(t, err)
+		assert.Equal(t, uint64(4), f.Header.MetadataKVCount)
+		assert.Len(t, f.Header.MetadataKV, 4)
+		got, ok := f.Header.MetadataKV.Get("tokenizer.chat_template")
+		require.True(t, ok)
+		assert.Equal(t, "PRIMARY\n", got.ValueString())
+		_, ok = f.Header.MetadataKV.Get("custom.shard2")
+		assert.False(t, ok)
+		// Shard 2 still padded using its own general.alignment (64).
+		assert.Zero(t, f.SplitTensorDataStartOffsets[1]%64)
+	})
+	t.Run("still validates later shard metadata", func(t *testing.T) {
+		firstKVs := []GGUFMetadataKV{
+			{Key: "split.no", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(0)},
+			{Key: "split.count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(2)},
+		}
+		cases := []struct {
+			name    string
+			kvs     []GGUFMetadataKV
+			wantErr string
+		}{
+			{
+				name: "duplicate key",
+				kvs: []GGUFMetadataKV{
+					{Key: "split.no", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1)},
+					{Key: "split.count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(2)},
+					{Key: "split.count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(2)},
+				},
+				wantErr: "duplicate metadata key",
+			},
+			{
+				name: "mismatched split.count",
+				kvs: []GGUFMetadataKV{
+					{Key: "split.no", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1)},
+					{Key: "split.count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(3)},
+				},
+				wantErr: "split.count differs",
+			},
+			{
+				name: "mismatched split.no",
+				kvs: []GGUFMetadataKV{
+					{Key: "split.no", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(0)},
+					{Key: "split.count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(2)},
+				},
+				wantErr: "split.no differs",
+			},
+		}
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				_, err := ParseGGUFFile(write(t, ggufBytes(firstKVs, one, 32, 4), ggufBytes(c.kvs, one, 32, 4)))
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), c.wantErr)
+			})
+		}
+	})
 }
 
-// TestGGUFFileCache_SkipsOlderEntries keeps an entry written before the readers
-// were validated at parse time out of reach.
+// TestGGUFFileCache_SkipsOlderEntries keeps entries written under earlier cache
+// versions out of reach when parse semantics change.
 func TestGGUFFileCache_SkipsOlderEntries(t *testing.T) {
 	o := _GGUFReadOptions{CachePath: t.TempDir()}
 	const url = "https://example.invalid/m.gguf"
 	limits := fmt.Sprintf("%d-%d", o.metadataBudget(), o.remoteShardLimit())
-	old := GGUFFileCache(filepath.Join(o.CachePath, "v2", "remote", limits))
 	entry := GGUFFile{TensorInfos: GGUFTensorInfos{{Name: "a"}}}
 	bs, err := json.Marshal(entry)
 	require.NoError(t, err)
-	require.NoError(t, os.MkdirAll(filepath.Dir(old.getKeyPath(url)), 0o755))
-	require.NoError(t, os.WriteFile(old.getKeyPath(url), bs, 0o644))
+	for _, ver := range []string{"v2", "v3"} {
+		old := GGUFFileCache(filepath.Join(o.CachePath, ver, "remote", limits))
+		require.NoError(t, os.MkdirAll(filepath.Dir(old.getKeyPath(url)), 0o755))
+		require.NoError(t, os.WriteFile(old.getKeyPath(url), bs, 0o644))
+	}
 
 	_, err = o.parsedFileCache("remote").Get(url, time.Hour)
 	require.ErrorIs(t, err, ErrGGUFFileCacheMissed)

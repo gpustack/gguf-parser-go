@@ -1,7 +1,6 @@
 package gguf_parser
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -419,7 +418,6 @@ func (gf *GGUFFile) readShard(f _GGUFFileReadSeeker, o _GGUFReadOptions, index, 
 	if err := _validateCountWithRemaining(f, metadataKVCount, version, "metadatakvcount"); err != nil {
 		return err
 	}
-	gf.Header.MetadataKVCount += metadataKVCount
 
 	// The alignment of this shard, which pads its own data section; a later
 	// shard does not inherit the first one's. Some writers omit it; 32 is the
@@ -437,6 +435,15 @@ func (gf *GGUFFile) readShard(f _GGUFFileReadSeeker, o _GGUFReadOptions, index, 
 			kv, err := rd.Read()
 			if err != nil {
 				return fmt.Errorf("read metadata kv %d: %w", i, err)
+			}
+			// llama.cpp refuses empty keys, keys with embedded NUL bytes, and
+			// duplicate keys, see
+			// https://github.com/ggml-org/llama.cpp/blob/75bfc7de2/ggml/src/gguf.cpp#L553-L564.
+			if kv.Key == "" {
+				return fmt.Errorf("metadata key %d is empty", i)
+			}
+			if strings.IndexByte(kv.Key, 0) >= 0 {
+				return fmt.Errorf("metadata key %d contains a NUL byte", i)
 			}
 			if _, ok := seen[kv.Key]; ok {
 				return fmt.Errorf("duplicate metadata key %q", kv.Key)
@@ -467,11 +474,18 @@ func (gf *GGUFFile) readShard(f _GGUFFileReadSeeker, o _GGUFReadOptions, index, 
 					}
 				}
 			}
-			if kv.Key == "split.no" {
-				gf.Header.MetadataKVCount--
+			// Model metadata lives only in shard 0, matching llama.cpp's
+			// llama_model_loader, see
+			// https://github.com/ggml-org/llama.cpp/blob/75bfc7de2/src/llama-model-loader.cpp#L575-L715.
+			// Later shards are still read and validated above for their own
+			// keys, alignment, and split numbers.
+			if index != 0 || kv.Key == "split.no" {
 				continue
 			}
 			gf.Header.MetadataKV = append(gf.Header.MetadataKV, kv)
+		}
+		if index == 0 {
+			gf.Header.MetadataKVCount = uint64(len(gf.Header.MetadataKV))
 		}
 	}
 
@@ -1890,13 +1904,15 @@ func (rd _GGUFReader) ReadString() (v string, err error) {
 	if err := rd.budget.reserve(l, 1); err != nil {
 		return "", err
 	}
-	// Grow large strings only as their bytes arrive.
+	// Grow large strings only as their bytes arrive. Return raw bytes verbatim,
+	// matching llama.cpp's gguf_reader::read(std::string &), see
+	// https://github.com/ggml-org/llama.cpp/blob/75bfc7de2/ggml/src/gguf.cpp#L325-L340.
 	if l > 32<<10 {
 		var value strings.Builder
 		if _, err := io.CopyN(&value, rd.f, int64(l)); err != nil {
 			return "", fmt.Errorf("read string: %w", err)
 		}
-		return strings.TrimSpace(value.String()), nil
+		return value.String(), nil
 	}
 	b := bytex.GetBytes(l)
 	defer bytex.Put(b)
@@ -1904,7 +1920,7 @@ func (rd _GGUFReader) ReadString() (v string, err error) {
 		return "", fmt.Errorf("read string: %w", err)
 	}
 
-	return string(bytes.TrimSpace(b)), nil
+	return string(b), nil
 }
 
 func (rd _GGUFReader) SkipReadingString() (err error) {
