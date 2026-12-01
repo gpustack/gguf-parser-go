@@ -418,7 +418,6 @@ func (gf *GGUFFile) readShard(f _GGUFFileReadSeeker, o _GGUFReadOptions, index, 
 	if err := _validateCountWithRemaining(f, metadataKVCount, version, "metadatakvcount"); err != nil {
 		return err
 	}
-	gf.Header.MetadataKVCount += metadataKVCount
 
 	// The alignment of this shard, which pads its own data section; a later
 	// shard does not inherit the first one's. Some writers omit it; 32 is the
@@ -475,11 +474,18 @@ func (gf *GGUFFile) readShard(f _GGUFFileReadSeeker, o _GGUFReadOptions, index, 
 					}
 				}
 			}
-			if kv.Key == "split.no" {
-				gf.Header.MetadataKVCount--
+			// Model metadata lives only in shard 0, matching llama.cpp's
+			// llama_model_loader, see
+			// https://github.com/ggml-org/llama.cpp/blob/75bfc7de2/src/llama-model-loader.cpp#L575-L715.
+			// Later shards are still read and validated above for their own
+			// keys, alignment, and split numbers.
+			if index != 0 || kv.Key == "split.no" {
 				continue
 			}
 			gf.Header.MetadataKV = append(gf.Header.MetadataKV, kv)
+		}
+		if index == 0 {
+			gf.Header.MetadataKVCount = uint64(len(gf.Header.MetadataKV))
 		}
 	}
 
