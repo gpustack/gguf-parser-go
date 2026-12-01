@@ -8,11 +8,14 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/davecgh/go-spew/spew"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseGGUFFile(t *testing.T) {
@@ -885,10 +888,115 @@ func TestParseGGUFFile_ProjectorHyperparameters(t *testing.T) {
 }
 
 func TestParseGGUFFile_DuplicateMetadataKey(t *testing.T) {
-	kv := GGUFMetadataKV{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "llama"}
-	if _, err := ParseGGUFFile(writeProjectorGGUF(t, []GGUFMetadataKV{kv, kv})); err == nil {
-		t.Error("expected an error for a duplicate metadata key")
+	cases := []struct {
+		name string
+		kvs  []GGUFMetadataKV
+	}{
+		{
+			name: "identical entries",
+			kvs: []GGUFMetadataKV{
+				{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "llama"},
+				{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "llama"},
+			},
+		},
+		{
+			name: "distinct values under same key",
+			kvs: []GGUFMetadataKV{
+				{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "llama"},
+				{Key: "tokenizer.chat_template", ValueType: GGUFMetadataValueTypeString, Value: "TEMPLATE_A\n"},
+				{Key: "tokenizer.chat_template", ValueType: GGUFMetadataValueTypeString, Value: "TEMPLATE_B\n"},
+			},
+		},
 	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := ParseGGUFFile(writeProjectorGGUF(t, c.kvs))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "duplicate metadata key")
+		})
+	}
+}
+
+func TestParseGGUFFile_InvalidMetadataKey(t *testing.T) {
+	cases := []struct {
+		name string
+		key  string
+	}{
+		{"empty key", ""},
+		{"key containing NUL byte", "tokenizer.\x00chat_template"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			kv := GGUFMetadataKV{Key: c.key, ValueType: GGUFMetadataValueTypeString, Value: "x"}
+			_, err := ParseGGUFFile(writeProjectorGGUF(t, []GGUFMetadataKV{kv}))
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestReadStringPreservesWhitespace(t *testing.T) {
+	large := " " + strings.Repeat("A", 40000) + "\n"
+	t.Run("scalar strings", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			key   string
+			value string
+		}{
+			{"trailing newline", "tokenizer.chat_template", "TEMPLATE_A\n"},
+			{"leading and trailing whitespace", "custom.padded", "  padded\t"},
+			{"large string over 32KiB", "custom.large", large},
+		}
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				f, err := ParseGGUFFile(writeProjectorGGUF(t, []GGUFMetadataKV{
+					{Key: c.key, ValueType: GGUFMetadataValueTypeString, Value: c.value},
+				}))
+				require.NoError(t, err)
+				got, ok := f.Header.MetadataKV.Get(c.key)
+				require.True(t, ok)
+				assert.Equal(t, c.value, got.ValueString())
+			})
+		}
+	})
+
+	t.Run("string array elements", func(t *testing.T) {
+		tokens := []any{" ", "\n", " the"}
+		f, err := ParseGGUFFile(writeProjectorGGUF(t, []GGUFMetadataKV{
+			{
+				Key:       "tokenizer.ggml.tokens",
+				ValueType: GGUFMetadataValueTypeArray,
+				Value:     GGUFMetadataKVArrayValue{Type: GGUFMetadataValueTypeString, Array: tokens},
+			},
+		}))
+		require.NoError(t, err)
+		got, ok := f.Header.MetadataKV.Get("tokenizer.ggml.tokens")
+		require.True(t, ok)
+		assert.Equal(t, []string{" ", "\n", " the"}, got.ValueArray().ValuesString())
+	})
+
+	t.Run("metadata keys stay exact", func(t *testing.T) {
+		f, err := ParseGGUFFile(writeProjectorGGUF(t, []GGUFMetadataKV{
+			{Key: " tokenizer.chat_template ", ValueType: GGUFMetadataValueTypeString, Value: "PADDED\n"},
+			{Key: "tokenizer.chat_template", ValueType: GGUFMetadataValueTypeString, Value: "EXACT\n"},
+		}))
+		require.NoError(t, err)
+		padded, ok := f.Header.MetadataKV.Get(" tokenizer.chat_template ")
+		require.True(t, ok)
+		assert.Equal(t, "PADDED\n", padded.ValueString())
+		exact, ok := f.Header.MetadataKV.Get("tokenizer.chat_template")
+		require.True(t, ok)
+		assert.Equal(t, "EXACT\n", exact.ValueString())
+	})
+
+	t.Run("tensor names stay exact", func(t *testing.T) {
+		ti := testTensor{name: " w ", dims: []uint64{4}}
+		p := filepath.Join(t.TempDir(), "tensor_ws.gguf")
+		require.NoError(t, os.WriteFile(p, ggufBytes(nil, []testTensor{ti}, 32, ti.f32Bytes()), 0o644))
+		f, err := ParseGGUFFile(p)
+		require.NoError(t, err)
+		require.Len(t, f.TensorInfos, 1)
+		assert.Equal(t, " w ", f.TensorInfos[0].Name)
+	})
 }
 
 func TestParseGGUFFile_InvalidAlignment(t *testing.T) {
