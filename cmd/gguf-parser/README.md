@@ -170,6 +170,11 @@ GLOBAL OPTIONS:
 
 ## GGUF File Compatibility
 
+**Since v0.29.0**, the parser preserves leading and trailing whitespace in GGUF strings, including metadata keys and tokenizer tokens.
+Use exact key names: `"general.name "` does not match `"general.name"`. The parser rejects empty keys and keys containing a NUL byte.
+For split files, put model metadata in the first shard. The parser still checks later shards but does not merge their metadata.
+The first remote read after an upgrade ignores older parse cache entries.
+
 **Since v0.28.5**, the parser checks the type of every architecture key the readers consume, including the
 per-architecture, `clip.*`, and `adapter.*` keys, and refuses a mistyped key at parse time instead of failing in
 a reader. A per-layer array such as `attention.head_count` or `feed_forward_length` must hold exactly `block_count`
