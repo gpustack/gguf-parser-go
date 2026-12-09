@@ -658,6 +658,92 @@ func TestGGUFFile_EstimateLLaMACppRun_OutputBufferStaysOnHost(t *testing.T) {
 	}
 }
 
+func TestGGUFFile_EstimateLLaMACppRun_AttentionMaskFollowsFlashAttention(t *testing.T) {
+	// llama.cpp types the attention mask F16 whenever flash attention is on and
+	// F32 otherwise (src/llama-graph.cpp, build_attn_inp_kq_mask). The mask rides
+	// the host input bundle, so flipping the flag must halve exactly the mask
+	// bytes of Computation.Input and leave the rest of the bundle alone.
+	ctx := context.Background()
+
+	f, err := ParseGGUFFileFromHuggingFace(
+		ctx,
+		"NousResearch/Hermes-2-Pro-Mistral-7B-GGUF",
+		"Hermes-2-Pro-Mistral-7B.Q5_K_M.gguf",
+		SkipLargeMetadata())
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+
+	// A context and a batch divisible by 256 keep the padding out of the delta.
+	const ctxSize, batchSize = 8192, 512
+	base := []GGUFRunEstimateOption{
+		WithLLaMACppContextSize(ctxSize),
+		WithLLaMACppLogicalBatchSize(batchSize),
+		WithLLaMACppPhysicalBatchSize(batchSize),
+	}
+
+	noFlash := f.EstimateLLaMACppRun(base...)
+	flash := f.EstimateLLaMACppRun(append(append([]GGUFRunEstimateOption{}, base...), WithFlashAttention())...)
+
+	// F32 [n_kv, n_batch] against F16 [n_kv, n_batch].
+	wantDelta := uint64(ctxSize) * uint64(batchSize) * (4 - 2)
+	gotDelta := uint64(noFlash.Devices[0].Computation.Input) - uint64(flash.Devices[0].Computation.Input)
+	if gotDelta != wantDelta {
+		t.Errorf("host input charge under flash attention: got a delta of %d bytes, want exactly the mask halving of %d bytes",
+			gotDelta, wantDelta)
+	}
+}
+
+func TestGGUFFile_EstimateLLaMACppRun_SplitInputsStayOnHost(t *testing.T) {
+	// The graph inputs live on the host: llama.cpp assigns them to the CPU
+	// backend, which uses the first device's host buffer type when devices exist
+	// (src/llama-context.cpp, the backend_buft loop). A backend that consumes an
+	// input gets one copy at its real size in its own buffer
+	// (ggml/src/ggml-backend.cpp, split-graph pass 5), and the flash compute
+	// moments already price that copy on the device. A tensor split must
+	// therefore not multiply the input bundle on every device: a flat x4 of an
+	// F32-sized bundle charged about 9.2 GiB of phantom VRAM per card at a
+	// 262144-token context with a 2048 ubatch, which is enough to reject a
+	// deployment that fits (gpustack/gpustack#6861).
+	ctx := context.Background()
+
+	f, err := ParseGGUFFileFromHuggingFace(
+		ctx,
+		"NousResearch/Hermes-2-Pro-Mistral-7B-GGUF",
+		"Hermes-2-Pro-Mistral-7B.Q5_K_M.gguf",
+		SkipLargeMetadata())
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+
+	const ctxSize, batchSize = 8192, 512
+	e := f.EstimateLLaMACppRun(
+		WithLLaMACppContextSize(ctxSize),
+		WithLLaMACppLogicalBatchSize(batchSize),
+		WithLLaMACppPhysicalBatchSize(batchSize),
+		WithFlashAttention(),
+		WithTensorSplitFraction([]float64{0.5, 1}),
+	)
+
+	if got := uint64(e.Devices[0].Computation.Input); got == 0 {
+		t.Errorf("host Computation.Input is 0, but the graph inputs live on the host")
+	}
+	for i, d := range e.Devices[1:] {
+		if got := uint64(d.Computation.Input); got != 0 {
+			t.Errorf("device %d carries Computation.Input %d, but the inputs stay on the host and the device copy is priced by the compute moments",
+				i+1, got)
+		}
+		// The device-side mask is the one the flash compute moments price.
+		wantMask := uint64(ctxSize) * uint64(batchSize) * 2
+		if got := uint64(d.Computation.Compute); got < wantMask {
+			t.Errorf("device %d compute moment %d is below the F16 mask alone (%d): the mask is missing from the device",
+				i+1, got, wantMask)
+		}
+	}
+}
+
 func TestGGUFFile_EstimateLLaMACppRun_OutputLayerCountsWithinOffloadLayers(t *testing.T) {
 	// llama.cpp fills the card from the end and counts the output layer inside
 	// n_gpu_layers: i_gpu_start = max(n_layer_all + 1 - n_gpu_layers, 0). The

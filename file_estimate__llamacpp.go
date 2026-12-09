@@ -1214,16 +1214,40 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 		e.Devices[0].Computation.Footprint += GGUFBytesScalar(gc)
 
 		// Tensor usage,
-		// see https://github.com/ggerganov/llama.cpp/blob/d6ef0e77dd25f54fb5856af47e3926cf6f36c281/llama.cpp#L16149.
+		// see https://github.com/ggml-org/llama.cpp/blob/d6ef0e77dd25f54fb5856af47e3926cf6f36c281/llama.cpp#L16149.
 		//
 		// First, get the usage of input layer,
-		// see https://github.com/ggerganov/llama.cpp/blob/d6ef0e77dd25f54fb5856af47e3926cf6f36c281/llama.cpp#L2279-L2290.
+		// see https://github.com/ggml-org/llama.cpp/blob/d6ef0e77dd25f54fb5856af47e3926cf6f36c281/llama.cpp#L2279-L2290.
+		//
+		// The graph inputs live on the host: llama.cpp assigns them to the CPU
+		// backend, which uses the first device's host buffer type when devices
+		// exist, that is, pinned system memory rather than VRAM (see
+		// https://github.com/ggml-org/llama.cpp/blob/279ba5e94/src/llama-context.cpp,
+		// the backend_buft loop). A device that consumes an input gets one copy
+		// at the real size in its own buffer (ggml/src/ggml-backend.cpp,
+		// ggml_backend_sched_split_graph, pass 5), and the flash compute moments
+		// below already price that copy, so the inputs charge the host only and
+		// never multiply onto the split devices. The pipeline-parallel graph
+		// duplication (GGML_SCHED_MAX_COPIES) is not modeled: it needs a specific
+		// device conjunction (see llama-context.cpp, the pipeline_parallel
+		// conjunction) and would multiply the whole compute buffer, not the
+		// inputs alone.
+		//
+		// The attention mask follows the flash attention flag: llama.cpp types it
+		// F16 whenever flash attention is on and F32 otherwise, see
+		// https://github.com/ggml-org/llama.cpp/blob/b12602/src/llama-graph.cpp
+		// (build_attn_inp_kq_mask). The estimator cannot know a host's kernels,
+		// so a device without flash attention support still allocates F32 there.
+		kqMaskType := GGMLTypeF32
+		if o.FlashAttention {
+			kqMaskType = GGMLTypeF16
+		}
 		var (
 			inpTokens = GGMLTypeI32.RowSizeOf([]uint64{nBatch})                    // I32 [n_batch]
 			inpEmbd   = GGMLTypeF32.RowSizeOf([]uint64{a.EmbeddingLength, nBatch}) // F32 [n_embd, n_batch]
 			inpPos    = GGMLTypeI32.RowSizeOf([]uint64{nBatch})                    // I32 [n_batch]
 			inpOutIds = GGMLTypeI32.RowSizeOf([]uint64{nOutputs})                  // I32 [n_outputs],
-			inpKQMask = GGMLTypeF32.RowSizeOf([]uint64{nKV, nBatch})               // F32 [n_kv, n_batch]
+			inpKQMask = kqMaskType.RowSizeOf([]uint64{nKV, nBatch})                // [n_kv, n_batch] at the mask type
 			inpSMask  = GGMLTypeF32.RowSizeOf([]uint64{1, nSeq})                   // F32 [1, n_seq]
 			inpSSeq   = GGMLTypeI32.RowSizeOf([]uint64{nSeq, nBatch})              // I32 [n_seq, n_batch]
 		)
@@ -1239,27 +1263,6 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 			e.Devices[0].Computation.Input = GGUFBytesScalar(inpTokens + inpEmbd + 2*inpSMask + inpSSeq + inpOutIds)
 		default:
 			e.Devices[0].Computation.Input = GGUFBytesScalar(inpTokens + inpEmbd + inpPos + inpKQMask + inpOutIds)
-		}
-		{
-			var v GGUFBytesScalar
-			switch {
-			case a.interleavesAttention():
-				v = GGUFBytesScalar(inpEmbd + inpPos + inpKQMask + inpSMask + inpSSeq)
-			case a.AttentionRecurrent:
-				v = GGUFBytesScalar(inpEmbd + inpSMask + inpSSeq)
-			default:
-				v = GGUFBytesScalar(inpEmbd + inpPos + inpKQMask)
-			}
-			if len(o.RPCServers) == 0 && len(o.TensorSplitFraction) > 1 {
-				if a.ExpertCount > 0 {
-					v *= 2
-				} else {
-					v *= 4
-				}
-			}
-			for i := range e.Devices[1:] {
-				e.Devices[i+1].Computation.Input += v
-			}
 		}
 		// Since the steps between transformer layers are serial,
 		// the allocated memory can be reused for the next layer.
