@@ -913,41 +913,46 @@ func TestGGUFFile_EstimateLLaMACppRun_NextNContextCacheMatrix(t *testing.T) {
 		interval bool
 		nextn    uint32
 		drop     bool
+		whole    bool
 	}{
 		// The uniform rule: the main cache drops the trailing NextN layers.
-		{"dense nextn family (glm4moe, GLM-4.5 shape)", "glm4moe", false, 1, true},
+		{"dense nextn family (glm4moe, GLM-4.5 shape)", "glm4moe", false, 1, true, false},
 		// Already-excluded families, unchanged by the inversion.
-		{"interleaved hybrid (qwen35, Qwen3.5 style)", "", true, 1, true},
-		{"glm-dsa", "glm-dsa", false, 1, true},
-		{"deepseek32", "deepseek32", false, 1, true},
+		{"interleaved hybrid (qwen35, Qwen3.5 style)", "", true, 1, true, false},
+		{"glm-dsa", "glm-dsa", false, 1, true, false},
+		{"deepseek32", "deepseek32", false, 1, true, false},
 		// The master branches the old exception list missed.
-		{"glm5-next", "glm5-next", false, 1, true},
-		{"dots3note", "dots3note", false, 1, true},
-		{"hy_v4_flash", "hy_v4_flash", false, 1, true},
-		{"deepseek4 (DSV4)", "deepseek4", false, 1, true},
-		{"deepseek2 (V3 shape)", "deepseek2", false, 1, true},
+		{"glm5-next", "glm5-next", false, 1, true, false},
+		{"dots3note", "dots3note", false, 1, true, false},
+		{"hy_v4_flash", "hy_v4_flash", false, 1, true, false},
+		{"deepseek4 (DSV4)", "deepseek4", false, 1, true, false},
+		{"deepseek2 (V3 shape)", "deepseek2", false, 1, true, false},
 		// The exceptions: their NextN layers stay charged.
-		{"graniteswitch (router layer)", "graniteswitch", false, 1, false},
-		{"falcon-h1 (all-true filter)", "falcon-h1", false, 1, false},
-		{"inkling2 (all-true filter)", "inkling2", false, 1, false},
-		{"zaya1 (all-true filter)", "zaya1", false, 1, false},
+		{"graniteswitch (router layer)", "graniteswitch", false, 1, false, false},
+		{"falcon-h1 (all-true filter)", "falcon-h1", false, 1, false, false},
+		{"inkling2 (all-true filter)", "inkling2", false, 1, false, false},
+		{"zaya1 (all-true filter)", "zaya1", false, 1, false, false},
 		// The no-bound families: the hybrid default filters split by recurrence
 		// alone over every layer, and the HY_V4 non-flash caches filter nothing,
 		// so their NextN layers stay charged too.
-		{"jamba (default filter)", "jamba", false, 1, false},
-		{"plamo2 (default filter)", "plamo2", false, 1, false},
-		{"granitehybrid (default filter)", "granitehybrid", false, 1, false},
-		{"lfm2 (default filter)", "lfm2", false, 1, false},
-		{"lfm2moe (default filter)", "lfm2moe", false, 1, false},
-		{"lfm3 (default filter)", "lfm3", false, 1, false},
-		{"metis16 (default filter)", "metis16", false, 1, false},
-		{"kimi-linear (default filter)", "kimi-linear", false, 1, false},
-		{"kimi-k3 (default filter)", "kimi-k3", false, 1, false},
-		{"bailingmoe3 (default filter)", "bailingmoe3", false, 1, false},
-		{"raon1 (default filter)", "raon1", false, 1, false},
-		{"hy_v4 (no filter)", "hy_v4", false, 1, false},
-		// The all-NextN edge: an empty trunk excludes nothing.
-		{"all-NextN file (empty trunk)", "", true, 64, false},
+		{"jamba (default filter)", "jamba", false, 1, false, false},
+		{"plamo2 (default filter)", "plamo2", false, 1, false, false},
+		{"granitehybrid (default filter)", "granitehybrid", false, 1, false, false},
+		{"lfm2 (default filter)", "lfm2", false, 1, false, false},
+		{"lfm2moe (default filter)", "lfm2moe", false, 1, false, false},
+		{"lfm3 (default filter)", "lfm3", false, 1, false, false},
+		{"metis16 (default filter)", "metis16", false, 1, false, false},
+		{"kimi-linear (default filter)", "kimi-linear", false, 1, false, false},
+		{"kimi-k3 (default filter)", "kimi-k3", false, 1, false, false},
+		{"bailingmoe3 (default filter)", "bailingmoe3", false, 1, false, false},
+		{"raon1 (default filter)", "raon1", false, 1, false, false},
+		{"hy_v4 (no filter)", "hy_v4", false, 1, false, false},
+		{"moshi (no filter)", "moshi", false, 1, false, false},
+		// The all-NextN edge: the interleaved filters bind unconditionally, so
+		// an empty trunk caches nothing; the dense default branch guards its
+		// filter and keeps every layer.
+		{"all-NextN interleaved (empty trunk)", "", true, 64, true, true},
+		{"all-NextN dense (empty trunk)", "glm4moe", false, 64, false, false},
 	}
 
 	estimate := func() (uint64, uint64) {
@@ -970,6 +975,16 @@ func TestGGUFFile_EstimateLLaMACppRun_NextNContextCacheMatrix(t *testing.T) {
 				if delta != 0 {
 					t.Errorf("KV cache delta for %d NextN blocks: got %s, want 0",
 						tc.nextn, GGUFBytesScalar(delta))
+				}
+				return
+			}
+
+			if tc.whole {
+				// The empty trunk caches nothing at all for the trunk-bounded
+				// filters, so the whole charge drops.
+				if after != 0 || delta != before {
+					t.Errorf("KV cache for %d NextN blocks: got %s left of %s, want 0",
+						tc.nextn, GGUFBytesScalar(after), GGUFBytesScalar(before))
 				}
 				return
 			}

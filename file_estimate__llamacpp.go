@@ -1175,15 +1175,42 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 		// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3472-L3474,
 		// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-memory-hybrid.cpp#L49-L67,
 		// and https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3262-L3303.
-		// A file that is entirely NextN layers has an empty trunk, so the master
-		// guard keeps its layers cached.
+		// A file that is entirely NextN layers has an empty trunk: the dense
+		// default branch guards its filter with n_layer() > 0 and keeps every
+		// layer, while the trunk-bounded branches above filter unconditionally
+		// and cache nothing,
+		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3586-L3594
+		// (the guard) against
+		// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3483-L3488
+		// and its L3144-L3151 (the unbounded filters).
 		// No MTP-context reservation: the draft cache exists only under speculative
 		// decoding and sizes its layer from the SWA arm,
 		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-kv-cache-iswa.cpp#L68-L81,
 		// so the estimator models the spec-off default and under-reserves for a
 		// speculative user.
+		trunkBoundedCache := a.interleavesAttention() ||
+			slices.Contains([]string{
+				// The Qwen-hybrid branch and the DSA families: their filters bind
+				// unconditionally, whatever the trunk.
+				"step35",
+				"hy-v3",
+				"glm-dsa",
+				"mimo2",
+				"deepseek32",
+				// The explicit trunk-bounding cases.
+				"glm5-next",
+				"dots3note",
+				"hy_v4_flash",
+				"deepseek4",
+				"nemotron_h",
+				"nemotron_h_moe",
+			}, a.Architecture)
 		nextNWithoutKV := a.NextNPredictLayers > 0 &&
-			a.BlockCount > uint64(a.NextNPredictLayers) &&
+			// A count beyond the block count wraps n_layer() huge, so every layer
+			// stays cached; the parse guard refuses such a file, and this only
+			// serves a post-parse mutation.
+			uint64(a.NextNPredictLayers) <= a.BlockCount &&
+			(trunkBoundedCache || a.BlockCount > uint64(a.NextNPredictLayers)) &&
 			!slices.Contains([]string{
 				// The router layer and the all-true-filter hybrids.
 				"graniteswitch",
@@ -1192,7 +1219,9 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 				"inkling2_loop",
 				"zaya1",
 				// The hybrid default-filter families and the HY_V4 non-flash,
-				// which bound no cache to the trunk.
+				// which bound no cache to the trunk, and MOSHI, which builds its
+				// window cache with no layer filter at all,
+				// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3241-L3260.
 				"jamba",
 				"plamo2",
 				"granitehybrid",
@@ -1205,6 +1234,7 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 				"bailingmoe3",
 				"raon1",
 				"hy_v4",
+				"moshi",
 			}, a.Architecture)
 
 		charge := func(device int, key, value, parameter uint64) {
