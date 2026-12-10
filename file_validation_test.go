@@ -41,10 +41,11 @@ func tensorGGUFBytes(kvs []GGUFMetadataKV, tensorCount, padTo, dataBytes int) []
 	return ggufBytes(kvs, tensors, padTo, dataBytes)
 }
 
-// testTensor is an F32 tensor descriptor for ggufBytes.
+// testTensor is a tensor descriptor for ggufBytes, F32 by default.
 type testTensor struct {
 	name string
 	dims []uint64
+	typ  GGMLType
 }
 
 // f32Bytes is the size of a testTensor's data.
@@ -56,9 +57,9 @@ func (t testTensor) f32Bytes() int {
 	return elements * 4
 }
 
-// ggufBytes encodes a GGUF v3 file with the metadata, the F32 tensor
-// descriptors, padding up to padTo bytes from the start when padTo is positive,
-// and dataBytes bytes of tensor data.
+// ggufBytes encodes a GGUF v3 file with the metadata, the tensor descriptors
+// at their declared types, padding up to padTo bytes from the start when padTo
+// is positive, and dataBytes bytes of tensor data.
 func ggufBytes(kvs []GGUFMetadataKV, tensors []testTensor, padTo, dataBytes int) []byte {
 	var b []byte
 	u32 := func(v uint32) { b = binary.LittleEndian.AppendUint32(b, v) }
@@ -95,7 +96,7 @@ func ggufBytes(kvs []GGUFMetadataKV, tensors []testTensor, padTo, dataBytes int)
 		for _, d := range t.dims {
 			u64(d)
 		}
-		u32(0) // GGMLTypeF32
+		u32(uint32(t.typ))
 		u64(0) // offset
 	}
 	if padTo > 0 {
@@ -167,8 +168,9 @@ func TestParseGGUFFile_ArchitectureKeyTypes(t *testing.T) {
 			t.Run(g.name+"/"+key, func(t *testing.T) {
 				// Drop the key under test from the base so the file carries it once.
 				base := slices.DeleteFunc(slices.Clone(g.base), func(k GGUFMetadataKV) bool { return k.Key == key })
-				// A per-layer array must name every layer, so the array forms carry a layer count.
-				if spec == metadataValueNumericArray {
+				// A per-layer array must name every layer, and a NextN count
+				// lives inside the layer count, so both forms carry one.
+				if spec == metadataValueNumericArray || suffix == kvNextNPredictLayers {
 					base = append(base, GGUFMetadataKV{Key: "llama.block_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1)})
 				}
 				kv := wrong[spec]
@@ -408,6 +410,41 @@ func TestParseGGUFFile_PerLayerArrayLength(t *testing.T) {
 	f, err := ParseGGUFFile(writeProjectorGGUF(t, []GGUFMetadataKV{arch, blocks(2), arr("llama.expert_used_count", 4, 8)}))
 	require.NoError(t, err)
 	assert.Equal(t, uint32(4), f.Architecture().ExpertUsedCount)
+}
+
+// TestParseGGUFFile_NextNPredictLayersBound refuses a nextn_predict_layers
+// value outside block_count: the estimator subtracts the count from the layer
+// count, and an unbounded value would wrap that subtraction into a huge
+// footprint.
+func TestParseGGUFFile_NextNPredictLayersBound(t *testing.T) {
+	arch := GGUFMetadataKV{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "llama"}
+	blocks := func(n uint32) GGUFMetadataKV {
+		return GGUFMetadataKV{Key: "llama.block_count", ValueType: GGUFMetadataValueTypeUint32, Value: n}
+	}
+	nextN := func(v any) GGUFMetadataKV {
+		return GGUFMetadataKV{Key: "llama.nextn_predict_layers", ValueType: GGUFMetadataValueTypeUint32, Value: v}
+	}
+	for _, c := range []struct {
+		name    string
+		kvs     []GGUFMetadataKV
+		refused bool
+	}{
+		{"nextN inside the layers", []GGUFMetadataKV{arch, blocks(2), nextN(uint32(2))}, false},
+		{"nextN beyond the layers", []GGUFMetadataKV{arch, blocks(2), nextN(uint32(3))}, true},
+		{"nextN without a layer count", []GGUFMetadataKV{arch, nextN(uint32(1))}, true},
+		{"negative nextN", []GGUFMetadataKV{arch, blocks(2), {Key: "llama.nextn_predict_layers", ValueType: GGUFMetadataValueTypeInt32, Value: int32(-1)}}, true},
+		{"fractional nextN", []GGUFMetadataKV{arch, blocks(2), {Key: "llama.nextn_predict_layers", ValueType: GGUFMetadataValueTypeFloat32, Value: float32(1.5)}}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := ParseGGUFFile(writeProjectorGGUF(t, c.kvs))
+			if c.refused {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "NextN")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 // TestParseGGUFFile_PerLayerArraySkipLargeMetadata keeps the per-layer arrays a

@@ -70,6 +70,7 @@ const (
 	GGMLTypeNVFP4
 	GGMLTypeQ1_0
 	GGMLTypeQ2_0
+	GGMLTypeF8_E4M3
 	_GGMLTypeCount // Unknown
 )
 
@@ -118,6 +119,11 @@ var _GGMLTypeTraits = map[GGMLType]GGMLTypeTrait{
 	GGMLTypeNVFP4:      {BlockSize: 64, TypeSize: 36, Quantized: true},
 	GGMLTypeQ1_0:       {BlockSize: 128, TypeSize: 18, Quantized: true},
 	GGMLTypeQ2_0:       {BlockSize: 64, TypeSize: 18, Quantized: true},
+	// F8_E4M3 is one byte per element and carries no quantization block,
+	// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/ggml/src/ggml.c#L777-L783.
+	// The Quantized flag gates the transposed-V charge, so a true flag here
+	// would over-reserve.
+	GGMLTypeF8_E4M3: {BlockSize: 1, TypeSize: 1},
 }
 
 // Trait returns the GGMLTypeTrait of the GGMLType.

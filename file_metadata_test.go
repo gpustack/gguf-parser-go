@@ -4,12 +4,70 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/davecgh/go-spew/spew"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func TestGGUFFile_extractFileTypeWithoutDeclaration(t *testing.T) {
+	// Without the optional general.file_type, the file type comes from the
+	// tensor counter's dominant type, so the reverse mapping must resolve the
+	// 39-42 types instead of reporting Unknown.
+	for _, c := range []struct {
+		typ GGMLType
+		ft  string
+	}{
+		{GGMLTypeNVFP4, "MOSTLY_NVFP4"},
+		{GGMLTypeQ1_0, "MOSTLY_Q1_0"},
+		{GGMLTypeQ2_0, "MOSTLY_Q2_0"},
+		{GGMLTypeF8_E4M3, "MOSTLY_F8_E4M3"},
+	} {
+		t.Run(c.ft, func(t *testing.T) {
+			ti := testTensor{name: "token_embd.weight", dims: []uint64{8}, typ: c.typ}
+			p := filepath.Join(t.TempDir(), "typed.gguf")
+			require.NoError(t, os.WriteFile(p, ggufBytes(nil, []testTensor{ti}, 32, int(c.typ.RowSizeOf([]uint64{8}))), 0o644))
+			f, err := ParseGGUFFile(p)
+			require.NoError(t, err)
+			ft := f.Metadata().FileType
+			assert.Equal(t, c.ft, ft.String())
+			assert.Equal(t, c.typ, ft.GGMLType())
+		})
+	}
+}
+
+func TestGGUFFile_extractFileTypeNewEntries(t *testing.T) {
+	// LLAMA_FTYPE grew the 39-42 entries the GGUFFileType enum follows, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/include/llama.h#L157-L163,
+	// so a declared general.file_type in that range stops printing Unknown.
+	cases := []struct {
+		value      uint32
+		ggmlType   uint32
+		descriptor string
+	}{
+		{39, 40, "NVFP4"},
+		{40, 41, "Q1_0"},
+		{41, 42, "Q2_0"},
+		{42, 43, "F8_E4M3"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.descriptor, func(t *testing.T) {
+			f, err := ParseGGUFFile(writeProjectorGGUF(t, []GGUFMetadataKV{
+				{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "llama"},
+				{Key: "general.file_type", ValueType: GGUFMetadataValueTypeUint32, Value: tc.value},
+			}))
+			require.NoError(t, err)
+			ft, ftd := f.extractFileType("llama")
+			assert.Equal(t, "MOSTLY_"+tc.descriptor, ft.String())
+			assert.Equal(t, tc.descriptor, ftd)
+			// The entry maps to the ggml type of its tensors.
+			assert.Equal(t, GGMLType(tc.ggmlType), ft.GGMLType())
+		})
+	}
+}
 
 func TestGGUFFile_Metadata(t *testing.T) {
 	ctx := context.Background()
