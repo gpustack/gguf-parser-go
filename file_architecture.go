@@ -288,6 +288,23 @@ type (
 		//
 		// Only used when Architecture is "clip" and ClipHasVisionEncoder is true.
 		ClipVisionImageMaxPixels uint32 `json:"clipVisionImageMaxPixels,omitempty"`
+		// ClipVisionMaxSliceNums is the llava-uhd slice cap of the vision encoder,
+		// 9 by default, see the clip.vision.max_slice_nums key.
+		//
+		// Only used when Architecture is "clip" and ClipHasVisionEncoder is true.
+		ClipVisionMaxSliceNums uint32 `json:"clipVisionMaxSliceNums,omitempty"`
+		// ClipVisionPreprocMaxTiles is the tile cap of the tiled vision
+		// preprocessors, 0 when the file declares none and the family default
+		// applies, see the clip.vision.preproc_max_tiles key.
+		//
+		// Only used when Architecture is "clip" and ClipHasVisionEncoder is true.
+		ClipVisionPreprocMaxTiles uint32 `json:"clipVisionPreprocMaxTiles,omitempty"`
+		// ClipVisionImageGridPinpoints are the width-height resolution pairs the
+		// llava-uhd pinpoints path slices an image into, flat as the GGUF declares
+		// them.
+		//
+		// Only used when Architecture is "clip" and ClipHasVisionEncoder is true.
+		ClipVisionImageGridPinpoints []uint32 `json:"clipVisionImageGridPinpoints,omitempty"`
 		// ClipVisionMMPatchMergeType indicates the merge type of the vision encoder.
 		//
 		// Only used when Architecture is "clip" and ClipHasVisionEncoder is true.
@@ -749,13 +766,16 @@ var _GGUFClipVisionRequiredKeys = []string{
 // ceil(sqrt(TokensMax)) tokens of patch_size * n_merge pixels each, see
 // https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.h#L296-L312.
 // MergeDefault is the patch merge the family assumes when the file declares
-// none, and ReadsImageMaxPixels marks the families that read
+// none, and MergeFromScaleFactor marks the families that read
+// clip.vision.projector.scale_factor as that merge instead of the spatial
+// merge size. ReadsImageMaxPixels marks the families that read
 // clip.vision.image_max_pixels: a declared bound below the cap shrinks the
 // square.
 type _GGUFClipWarmupImage struct {
-	TokensMax           uint64
-	MergeDefault        uint64
-	ReadsImageMaxPixels bool
+	TokensMax            uint64
+	MergeDefault         uint64
+	MergeFromScaleFactor bool
+	ReadsImageMaxPixels  bool
 }
 
 // _GGUFClipWarmupImages carries llama.cpp's own warm-up token caps, which no
@@ -763,7 +783,15 @@ type _GGUFClipWarmupImage struct {
 // over the 46*46 default grid and reads the pixel keys, see
 // https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L660-L691;
 // pixtral caps at 1024 tokens and reads no pixel keys, see
-// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L475-L501.
+// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L475-L501;
+// lfm3vl caps at the 46*46 default grid after the pixel keys it requires, see
+// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L718-L750;
+// gemma4v caps at the 280 max_soft_tokens of its processor over a 3x3 pooling
+// kernel, see
+// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L633-L651;
+// deepseek4v caps the whole token block at its 384 dsv4_max_n_token and reads
+// the scale factor as its merge, see
+// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L573-L595.
 // Every other projector type reserves for the image size it declares, which
 // is already the default.
 var _GGUFClipWarmupImages = map[string]_GGUFClipWarmupImage{
@@ -772,6 +800,9 @@ var _GGUFClipWarmupImages = map[string]_GGUFClipWarmupImage{
 	"qwen3vl_merger":   {TokensMax: 46 * 46, MergeDefault: 2, ReadsImageMaxPixels: true},
 	"qwen2.5o":         {TokensMax: 46 * 46, MergeDefault: 2, ReadsImageMaxPixels: true},
 	"pixtral":          {TokensMax: 1024, MergeDefault: 1},
+	"lfm3vl":           {TokensMax: 46 * 46, MergeDefault: 2, ReadsImageMaxPixels: true},
+	"gemma4v":          {TokensMax: 280, MergeDefault: 3, MergeFromScaleFactor: true},
+	"deepseek4v":       {TokensMax: 384, MergeDefault: 3, MergeFromScaleFactor: true},
 }
 
 func (gf *GGUFFile) clipArchitecture() (ga GGUFArchitecture) {
@@ -797,6 +828,9 @@ func (gf *GGUFFile) clipArchitecture() (ga GGUFArchitecture) {
 		visionImageSizeKey                    = "clip.vision.image_size"
 		visionImageMinPixelsKey               = "clip.vision.image_min_pixels"
 		visionImageMaxPixelsKey               = "clip.vision.image_max_pixels"
+		visionImageMaxSliceNumsKey            = "clip.vision.max_slice_nums"
+		visionImagePreprocMaxTilesKey         = "clip.vision.preproc_max_tiles"
+		visionImageGridPinpointsKey           = "clip.vision.image_grid_pinpoints"
 		visionPatchSizeKey                    = "clip.vision.patch_size"
 		visionMMPatchMergeTypeKey             = "clip.vision.mm_patch_merge_type"
 		visioSpatialMergeSizeKey              = "clip.vision.spatial_merge_size"
@@ -835,6 +869,9 @@ func (gf *GGUFFile) clipArchitecture() (ga GGUFArchitecture) {
 		visionImageSizeKey,
 		visionImageMinPixelsKey,
 		visionImageMaxPixelsKey,
+		visionImageMaxSliceNumsKey,
+		visionImagePreprocMaxTilesKey,
+		visionImageGridPinpointsKey,
 		visionPatchSizeKey,
 		visionMMPatchMergeTypeKey,
 		visioSpatialMergeSizeKey,
@@ -915,12 +952,39 @@ func (gf *GGUFFile) clipArchitecture() (ga GGUFArchitecture) {
 	if v, ok := m[visionImageMaxPixelsKey]; ok {
 		ga.ClipVisionImageMaxPixels = ValueNumeric[uint32](v)
 	}
+	// The llava-uhd slice cap defaults to 9 when the file declares none, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.h#L99.
+	if v, ok := m[visionImageMaxSliceNumsKey]; ok {
+		ga.ClipVisionMaxSliceNums = ValueNumeric[uint32](v)
+	} else {
+		ga.ClipVisionMaxSliceNums = 9
+	}
+	if v, ok := m[visionImagePreprocMaxTilesKey]; ok {
+		ga.ClipVisionPreprocMaxTiles = ValueNumeric[uint32](v)
+	}
+	// The pinpoints arrive as a flat Int32 array of width-height pairs; an odd
+	// or non-Int32 array is not a grid and stays unread.
+	if v, ok := m[visionImageGridPinpointsKey]; ok {
+		if v.ValueType == GGUFMetadataValueTypeArray {
+			if av := v.ValueArray(); av.Type == GGUFMetadataValueTypeInt32 && av.Len%2 == 0 {
+				for _, x := range av.ValuesInt32() {
+					ga.ClipVisionImageGridPinpoints = append(ga.ClipVisionImageGridPinpoints, uint32(x))
+				}
+			}
+		}
+	}
 	if v, ok := m[visionProjectionDimKey]; ok {
 		ga.ClipVisionProjectionDim = ValueNumeric[uint32](v)
 	}
 	ga.ClipVisionProjectorScaleFactor = 1
 	if ga.ClipProjectorType == "gemma3" {
 		ga.ClipVisionProjectorScaleFactor = 4
+	}
+	// Gemma4v pools a 3x3 patch kernel into one token, and its files declare no
+	// scale factor, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L633-L641.
+	if ga.ClipProjectorType == "gemma4v" {
+		ga.ClipVisionProjectorScaleFactor = 3
 	}
 	if v, ok := m[visionProjectorScaleFactorKey]; ok {
 		ga.ClipVisionProjectorScaleFactor = ValueNumeric[uint32](v)
@@ -1288,6 +1352,9 @@ var _GGUFClipKeyTypeSpecs = map[string]metadataValueTypeSpec{
 	"clip.vision.mm_patch_merge_type":          metadataValueString,
 	"clip.vision.image_min_pixels":             metadataValueNumeric,
 	"clip.vision.image_max_pixels":             metadataValueNumeric,
+	"clip.vision.image_grid_pinpoints":         metadataValueNumericArray,
+	"clip.vision.max_slice_nums":               metadataValueNumeric,
+	"clip.vision.preproc_max_tiles":            metadataValueNumeric,
 	"clip.vision.spatial_merge_size":           metadataValueNumeric,
 	"clip.vision.n_wa_pattern":                 metadataValueNumeric,
 	"clip.audio.embedding_length":              metadataValueNumeric,

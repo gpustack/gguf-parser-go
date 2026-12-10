@@ -1712,17 +1712,6 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 		//     https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L5234-L5392
 		heightMaxSize = uint64(a.ClipVisionImageSize)
 		widthMaxSize = heightMaxSize
-		if o.LMCVisualMaxImageSize != nil &&
-			(a.ClipHasQwen2VLMerger ||
-				a.ClipProjectorType == "qwen2vl_merger" ||
-				a.ClipProjectorType == "qwen2.5vl_merger" ||
-				a.ClipProjectorType == "qwen2.5o" ||
-				a.ClipProjectorType == "pixtral") {
-			// A caller's own maximum still wins over the warm-up square of these
-			// dynamic-resolution families, the way "--image-max-tokens" does.
-			heightMaxSize = uint64(*o.LMCVisualMaxImageSize)
-			widthMaxSize = heightMaxSize
-		}
 		nPatchSize := uint64(a.ClipVisionPatchSize)
 		// A dynamic-resolution projector reserves its graph for one square warm-up
 		// image whose side master derives from the image token count it caps the
@@ -1745,6 +1734,12 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 			if a.ClipVisionSpatialMergeSize > 0 {
 				merge = uint64(a.ClipVisionSpatialMergeSize)
 			}
+			if warmup.MergeFromScaleFactor && a.ClipVisionProjectorScaleFactor > 0 {
+				// The family reads clip.vision.projector.scale_factor as its merge,
+				// see for example the dots_ocr case at
+				// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L513-L520.
+				merge = uint64(a.ClipVisionProjectorScaleFactor)
+			}
 			tokensMax := warmup.TokensMax
 			if warmup.ReadsImageMaxPixels && a.ClipVisionImageMaxPixels > 0 {
 				// The declared pixel bound converts to tokens over the merged
@@ -1759,28 +1754,48 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 			widthMaxSize = heightMaxSize
 			warmupSized = true
 		}
+		if o.LMCVisualMaxImageSize != nil && !warmupSized {
+			// A caller's own maximum still wins over every warm-up square, the
+			// way "--image-max-tokens" does.
+			heightMaxSize = uint64(*o.LMCVisualMaxImageSize)
+			widthMaxSize = heightMaxSize
+		}
 		nPatchesHeight := heightMaxSize / nPatchSize
 		nPatchesWidth := widthMaxSize / nPatchSize
 		nPatches = nPatchesHeight * nPatchesWidth
 		patchesMaxSize = 1
 		switch {
+		case a.ClipProjectorType == "internvl":
+			// InternVL tiles its dynamic high-resolution path over at most
+			// preproc_max_tiles image_size-sized tiles plus the overview, 12 by
+			// default, see
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L353-L362
+			// and
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L4648-L4661.
+			tiles := uint64(12)
+			if a.ClipVisionPreprocMaxTiles > 0 {
+				tiles = uint64(a.ClipVisionPreprocMaxTiles)
+			}
+			patchesMaxSize = 1 + tiles
 		case a.ClipHasLLaVAProjector ||
 			a.ClipProjectorType == "mlp" ||
 			a.ClipProjectorType == "mlp_norm" ||
 			a.ClipProjectorType == "ldp" ||
 			a.ClipProjectorType == "ldpv2":
-			// The llava-uhd preprocessor slices the image up to max_slice_nums
-			// tiles, 9 by default, so the worst-case image is that many of the
-			// image's own patch count, see
+			// The llava-uhd preprocessor carries one overview image plus at most
+			// max_slice_nums tiles, 9 by default, or the tile grid of the pinpoints
+			// it declares, see
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-image.cpp#L533-L580
+			// and
 			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-image.cpp#L594.
 			if a.ClipVisionMMPatchMergeType != "flat" {
-				patchesMaxSize = 9
+				patchesMaxSize = a.clipLLaVAUHDEntryCount()
 			}
 		case a.ClipHasMiniCPMVProjector ||
 			a.ClipProjectorType == "resampler":
 			// MiniCPM-V slices through the same llava-uhd path, so the same
-			// 9-tile default bounds its resampler outputs.
-			patchesMaxSize = 9
+			// overview-plus-tiles bound covers its resampler outputs.
+			patchesMaxSize = a.clipLLaVAUHDEntryCount()
 		}
 
 		if o.LMCMaxProjectedCache != nil {
@@ -1876,6 +1891,27 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 			// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L4929-L4934
 			nPatches = uint64(a.ClipVisionImageSize) / nPatchSize
 			projectionDim = uint64(a.ClipVisionProjectionDim)
+		case "yasa2":
+			// Reka's ConvNeXt encoder adaptive-average-pools its feature map to a
+			// fixed 8x8 grid of output tokens however large the warm-up image is,
+			// see
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L4842-L4845.
+			// The encoder still runs over the whole patch grid, so the merge
+			// counts the positions behind one output token.
+			nPatches = 64
+			if grid := nPatchesHeight * nPatchesWidth; grid >= nPatches {
+				nPatchesMerged = grid / nPatches
+			}
+			projectionDim = uint64(a.ClipVisionProjectionDim)
+		case "deepseek4v":
+			// The deepseek4v resize solver caps the whole LLM token block at the
+			// 384 dsv4_max_n_token the family carries, so no image embeds more
+			// tokens than that, see
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L573-L595
+			// and
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-image.cpp#L1521-L1531.
+			nPatches = 384
+			projectionDim = uint64(a.ClipVisionProjectionDim)
 		default:
 			if !a.ClipHasQwen2VLMerger && !a.ClipHasLLaVAProjector && !a.ClipHasMiniCPMVProjector {
 				// Approximate a projector type without a special case above from what the GGUF declares,
@@ -1883,18 +1919,38 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 				// degrade to a rough estimate rather than an inflated one,
 				// see https://github.com/gpustack/gguf-parser-go/issues/21.
 				//
-				// Cap the image size like the known dynamic-resolution projector types,
-				// without inflating a smaller native image size by default.
+				// Cap the image tokens like master caps the dynamic-resolution families it
+				// adds: set_default_max_tokens() bounds the encoder at 46*46*4 patches, so a
+				// token cap over the merged patch area stands in for the flat pixel cap the
+				// approximation kept, see
+				// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.h#L288-L312.
+				// A declared clip.vision.image_max_pixels below the cap shrinks it, the
+				// way the pixel-reading families take the smaller bound, and a smaller
+				// native image size stays unfixed.
 				// A projector declaring no image size at all is dynamic resolution
-				// (dots_ocr does this); assume the default cap rather than zero-pixel images,
+				// (dots_ocr does this); assume the cap rather than zero-pixel images,
 				// which would charge nothing for the encoder.
-				if !warmupSized {
-					ms := uint64(ptr.Deref(o.LMCVisualMaxImageSize, 1024))
-					if o.LMCVisualMaxImageSize == nil && heightMaxSize > 0 && heightMaxSize < ms {
-						ms = heightMaxSize
+				if !warmupSized && o.LMCVisualMaxImageSize == nil && nPatchSize > 0 {
+					merge := uint64(1)
+					if a.ClipVisionSpatialMergeSize > 1 {
+						merge = uint64(a.ClipVisionSpatialMergeSize)
+					} else if a.ClipVisionProjectorScaleFactor > 1 {
+						merge = uint64(a.ClipVisionProjectorScaleFactor)
 					}
-					heightMaxSize = ms
-					widthMaxSize = ms
+					tokensMax := 46 * 46 * 4 / (merge * merge)
+					if a.ClipVisionImageMaxPixels > 0 {
+						patchArea := nPatchSize * nPatchSize * merge * merge
+						if declared := uint64(a.ClipVisionImageMaxPixels) / patchArea; declared < tokensMax {
+							tokensMax = declared
+						}
+					}
+					tokensPerSide := uint64(math.Ceil(math.Sqrt(float64(tokensMax))))
+					side := tokensPerSide * nPatchSize * merge
+					if heightMaxSize > 0 && heightMaxSize < side {
+						side = heightMaxSize
+					}
+					heightMaxSize = side
+					widthMaxSize = side
 				}
 				heightPatchSize := (heightMaxSize + nPatchSize - 1) / nPatchSize
 				widthPatchSize := (widthMaxSize + nPatchSize - 1) / nPatchSize
@@ -1964,7 +2020,13 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 				if hasClassEmbd {
 					nPositions += 1
 				}
-				if a.ClipHasQwen2VLMerger ||
+				if a.ClipProjectorType == "deepseek4v" {
+					// The output tokens carry the solver's cap rather than a grid division,
+					// so the encoder's positions come from the warm-up square's own patch
+					// count, the aligner grid the block layout is built from, see
+					// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L4947-L4953.
+					nPositions = nPatchesHeight * nPatchesWidth
+				} else if a.ClipHasQwen2VLMerger ||
 					a.ClipProjectorType == "qwen2vl_merger" ||
 					a.ClipProjectorType == "qwen2.5vl_merger" ||
 					a.ClipProjectorType == "qwen2.5o" {
@@ -2014,7 +2076,14 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 				compVcur := GGMLTypeF32.RowSizeOf([]uint64{nEmbd, nPositions})
 				compKcur := GGMLTypeF32.RowSizeOf([]uint64{nEmbd, nPositions})
 				compKQcur := GGMLTypeF32.RowSizeOf([]uint64{nPositions, nPositions, nHead})
-				if o.FlashAttention && nHead > 0 {
+				if a.ClipProjectorType == "yasa2" {
+					// The ConvNeXt encoder builds no attention at all: its graph carries
+					// convolution stages and pointwise matmuls only, see
+					// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/models/yasa2.cpp#L81-L160.
+					// The norm, V, and K rows above stay as the bound over the stage
+					// feature maps the encoder really materializes.
+					compKQcur = 0
+				} else if o.FlashAttention && nHead > 0 {
 					// The attention score matrix is not materialized with flash attention,
 					// the largest quadratic tensor left is the F16-cast mask,
 					// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-graph.cpp#L583-L597
@@ -2506,4 +2575,33 @@ func (u LLaMACppComputationMemoryUsage) Sum() GGUFBytesScalar {
 // see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-impl.h#L536-L537
 func ClipAligning(x, n uint64) uint64 {
 	return ((x + n - 1) / n) * n
+}
+
+// clipLLaVAUHDEntryCount returns how many image entries one llava-uhd image
+// carries at worst: the overview plus the tile count. A file that declares
+// image grid pinpoints slices its best-fit resolution into
+// (width/image_size)*(height/image_size) tiles, so the largest declared pair
+// bounds them, while a file without pinpoints caps the tiles at
+// max_slice_nums, 9 by default, see
+// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-image.cpp#L533-L620
+// and
+// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L186-L187.
+func (a *GGUFArchitecture) clipLLaVAUHDEntryCount() uint64 {
+	if pins := a.ClipVisionImageGridPinpoints; len(pins) >= 2 && len(pins)%2 == 0 && a.ClipVisionImageSize > 0 {
+		slice := uint64(a.ClipVisionImageSize)
+		maxTiles := uint64(0)
+		for i := 0; i+1 < len(pins); i += 2 {
+			w := ClipAligning(uint64(pins[i]), slice) / slice
+			h := ClipAligning(uint64(pins[i+1]), slice) / slice
+			if tiles := w * h; tiles > maxTiles {
+				maxTiles = tiles
+			}
+		}
+		return 1 + maxTiles
+	}
+	maxSlices := uint64(9)
+	if a.ClipVisionMaxSliceNums > 0 {
+		maxSlices = uint64(a.ClipVisionMaxSliceNums)
+	}
+	return 1 + maxSlices
 }

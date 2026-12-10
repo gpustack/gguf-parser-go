@@ -144,9 +144,13 @@ func TestGGUFFile_EstimateLLaMACppRun_Projector(t *testing.T) {
 	// The projector must not be estimated with the native image size,
 	// which charges an 8.7 GiB attention buffer for this one,
 	// see https://github.com/gpustack/gguf-parser-go/issues/21.
+	// lightonocr derives its warm-up square from the 46*46*4 default patch
+	// grid, 1288 px here, so the bound sits above that square's own 4.7 GiB
+	// attention buffer, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L502-L511.
 	dflt := f.EstimateLLaMACppRun().SummarizeItem(false, 0, 0)
-	if nonUMA := dflt.VRAMs[0].NonUMA; nonUMA > 4*gib {
-		t.Errorf("default estimate: NonUMA VRAM %s exceeds 4 GiB", nonUMA)
+	if nonUMA := dflt.VRAMs[0].NonUMA; nonUMA > 6*gib {
+		t.Errorf("default estimate: NonUMA VRAM %s exceeds 6 GiB", nonUMA)
 	}
 
 	// The visual max image size option must take effect for this projector type.
@@ -173,8 +177,8 @@ func TestGGUFFile_EstimateLLaMACppRun_Projector(t *testing.T) {
 		}
 	}
 	unknown := f.EstimateLLaMACppRun().SummarizeItem(false, 0, 0)
-	if nonUMA := unknown.VRAMs[0].NonUMA; nonUMA > 4*gib {
-		t.Errorf("unknown projector type estimate: NonUMA VRAM %s exceeds 4 GiB", nonUMA)
+	if nonUMA := unknown.VRAMs[0].NonUMA; nonUMA > 6*gib {
+		t.Errorf("unknown projector type estimate: NonUMA VRAM %s exceeds 6 GiB", nonUMA)
 	}
 }
 
@@ -272,13 +276,15 @@ func TestGGUFFile_EstimateLLaMACppRun_ProjectorLLaVASliceCount(t *testing.T) {
 	ctx := context.Background()
 
 	// master sizes the image embedding buffer out_embd from the image's own
-	// token count, and an LLaVA-UHD image carries at most max_slice_nums
-	// slices (default 9, plus the overview), see
+	// token count, and an LLaVA-UHD image carries the overview plus at most
+	// max_slice_nums slices (default 9), or the tile grid of the pinpoints it
+	// declares, see
 	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd.cpp#L2602-L2626
 	// and
-	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-image.cpp#L594.
-	// The estimator charges exactly that worst case: 9 slices of the image's
-	// own patch count, not the 6-patch worst-case multiplier llava.cpp kept.
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-image.cpp#L533-L580.
+	// The estimator charges exactly that worst case: the 672x672 largest
+	// pinpoint pair of this file holds 4 tiles, so the image carries 5 entries
+	// of the image's own patch count.
 	f, err := ParseGGUFFileFromHuggingFace(
 		ctx,
 		"cjpais/llava-v1.6-vicuna-7b-gguf",
@@ -299,7 +305,7 @@ func TestGGUFFile_EstimateLLaMACppRun_ProjectorLLaVASliceCount(t *testing.T) {
 		projectionDim = ti.Dimensions[0]
 	}
 
-	want := uint64(5*1024*1024) + uint64(f.Size-f.ModelSize) + 9*nPatches*projectionDim*4
+	want := uint64(5*1024*1024) + uint64(f.Size-f.ModelSize) + 5*nPatches*projectionDim*4
 	if got := uint64(f.EstimateLLaMACppRun().Devices[0].Footprint); got != want {
 		t.Errorf("llava image embedding footprint: got %s, want %s",
 			GGUFBytesScalar(got), GGUFBytesScalar(want))
@@ -1739,5 +1745,186 @@ func TestGGUFFile_EstimateLLaMACppRun_MeasuredSweep(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestGGUFFile_EstimateLLaMACppRun_ProjectorWarmupTokenCaps(t *testing.T) {
+	ctx := context.Background()
+
+	// Each family sizes its warm-up square from the image token cap it carries
+	// in llama.cpp's own code, and the output tokens from the warm-up square's
+	// grid; the references sit in the case comments below.
+	cases := []struct {
+		name string
+		// repo and file hold the sampled mmproj.
+		repo, file string
+		// nEmbd and nHead size the encoder rows, nPositions the warm-up grid.
+		nEmbd, nHead, nPositions uint64
+		// tokens is the image-embed token count, projectionDim the row width.
+		tokens, projectionDim uint64
+	}{
+		{
+			// n_merge 3 pooling kernel, set_limit_image_tokens(70, 1120), and
+			// set_default_max_tokens(280) put the square at 17 tokens per side
+			// of 16*3 pixels, see
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L633-L651.
+			name: "gemma4v", repo: "unsloth/gemma-4-26B-A4B-it-GGUF", file: "mmproj-F16.gguf",
+			nEmbd: 1152, nHead: 16, nPositions: 51 * 51, tokens: 289, projectionDim: 2816,
+		},
+		{
+			// dsv4_max_n_token 384 caps the whole token block, and the warm-up
+			// square holds 20 tokens per side of 14*3 pixels, see
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L573-L595.
+			name: "deepseek4v", repo: "unsloth/DeepSeek-V4-Flash-Vision-Exp-GGUF", file: "mmproj-F16.gguf",
+			nEmbd: 1024, nHead: 16, nPositions: 60 * 60, tokens: 384, projectionDim: 4096,
+		},
+		{
+			// The 46*46 default grid caps the declared 16384 max tokens down,
+			// see
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L718-L750.
+			name: "lfm3vl", repo: "LiquidAI/LFM3-VL-2B-GGUF", file: "mmproj-LFM3-VL-2B-F16.gguf",
+			nEmbd: 1024, nHead: 16, nPositions: 92 * 92, tokens: 2116, projectionDim: 2048,
+		},
+		{
+			// No declared image size; the 46*46 default grid over the declared
+			// 11289600 max pixels stands, see
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L513-L520.
+			name: "dots_ocr", repo: "ggml-org/dots.ocr-GGUF", file: "mmproj-dots.ocr-f16.gguf",
+			nEmbd: 1536, nHead: 12, nPositions: 92 * 92, tokens: 2116, projectionDim: 1536,
+		},
+		{
+			// The declared 1016064 max pixels is 1296 tokens, below the
+			// 46*46 default grid, see
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L523-L531.
+			name: "dots3note_v", repo: "cdanis/dots3-note-prev-GGUF-mmproj", file: "mmproj-dots3-note-prev-f16.gguf",
+			nEmbd: 1536, nHead: 24, nPositions: 72 * 72, tokens: 1296, projectionDim: 5120,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := ParseGGUFFileFromHuggingFace(ctx, tc.repo, tc.file, SkipLargeMetadata())
+			if err != nil {
+				t.Fatal(err)
+				return
+			}
+
+			wantCompute := 4*GGMLTypeF32.RowSizeOf([]uint64{tc.nEmbd, tc.nPositions}) +
+				GGMLTypeF32.RowSizeOf([]uint64{tc.nPositions, tc.nPositions, tc.nHead})
+			if got := uint64(f.EstimateLLaMACppRun().Devices[1].Computation.Compute); got != wantCompute {
+				t.Errorf("device compute at the token-capped warm-up: got %s, want %s",
+					GGUFBytesScalar(got), GGUFBytesScalar(wantCompute))
+			}
+
+			wantFootprint := uint64(5*1024*1024) + uint64(f.Size-f.ModelSize) + tc.tokens*tc.projectionDim*4
+			if got := uint64(f.EstimateLLaMACppRun().Devices[0].Footprint); got != wantFootprint {
+				t.Errorf("image embedding footprint: got %s, want %s",
+					GGUFBytesScalar(got), GGUFBytesScalar(wantFootprint))
+			}
+		})
+	}
+}
+
+func TestGGUFFile_EstimateLLaMACppRun_Yasa2PooledTokens(t *testing.T) {
+	ctx := context.Background()
+
+	// Reka's yasa2 pools its ConvNeXt feature map down to a fixed 8x8 grid of
+	// 64 output tokens, however large the warm-up image is, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L4842-L4845.
+	// The ConvNeXt graph builds no attention score matrix at all, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/models/yasa2.cpp#L81-L160.
+	f, err := ParseGGUFFileFromHuggingFace(
+		ctx,
+		"Vastined/reka-edge-2603-GGUF",
+		"mmproj-reka-edge-2603-F16.gguf",
+		SkipLargeMetadata())
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	a := f.Architecture()
+
+	// The warm-up image is the declared 512 px square, patch size 4: the
+	// encoder runs over 128*128 positions and the projector emits 64 tokens.
+	nPositions := uint64(512 / 4 * 512 / 4)
+	wantCompute := 4 * GGMLTypeF32.RowSizeOf([]uint64{a.ClipVisionEmbeddingLength, nPositions})
+	if got := uint64(f.EstimateLLaMACppRun().Devices[1].Computation.Compute); got != wantCompute {
+		t.Errorf("yasa2 device compute without attention: got %s, want %s",
+			GGUFBytesScalar(got), GGUFBytesScalar(wantCompute))
+	}
+
+	wantFootprint := uint64(5*1024*1024) + uint64(f.Size-f.ModelSize) + 64*uint64(a.ClipVisionProjectionDim)*4
+	if got := uint64(f.EstimateLLaMACppRun().Devices[0].Footprint); got != wantFootprint {
+		t.Errorf("yasa2 image embedding footprint: got %s, want %s",
+			GGUFBytesScalar(got), GGUFBytesScalar(wantFootprint))
+	}
+}
+
+func TestGGUFFile_EstimateLLaMACppRun_InternVLTileCount(t *testing.T) {
+	ctx := context.Background()
+
+	// InternVL tiles its dynamic high-resolution path over at most
+	// preproc_max_tiles image_size-sized tiles, 12 by default, plus the
+	// overview, and master sizes out_embd from that whole token count, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L353-L362
+	// and
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd.cpp#L2602-L2626.
+	f, err := ParseGGUFFileFromHuggingFace(
+		ctx,
+		"ggml-org/InternVL3-1B-Instruct-GGUF",
+		"mmproj-InternVL3-1B-Instruct-f16.gguf",
+		SkipLargeMetadata())
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	a := f.Architecture()
+
+	// One 448 px tile at patch size 14 pools by the 2x2 scale factor into
+	// 16*16 tokens, and mm.model.mlp.3.weight carries the row width.
+	nPatches := (uint64(a.ClipVisionImageSize) / uint64(a.ClipVisionPatchSize))
+	nPatches = nPatches * nPatches / 4
+	projectionDim := uint64(1)
+	if ti, ok := f.TensorInfos.Get("mm.model.mlp.3.weight"); ok {
+		projectionDim = ti.dim(1)
+	}
+
+	want := uint64(5*1024*1024) + uint64(f.Size-f.ModelSize) + 13*nPatches*projectionDim*4
+	if got := uint64(f.EstimateLLaMACppRun().Devices[0].Footprint); got != want {
+		t.Errorf("internvl image embedding footprint: got %s, want %s",
+			GGUFBytesScalar(got), GGUFBytesScalar(want))
+	}
+}
+
+func TestGGUFFile_EstimateLLaMACppRun_MiniCPMVSliceCount(t *testing.T) {
+	ctx := context.Background()
+
+	// MiniCPM-V slices through the llava-uhd path: one overview image plus at
+	// most max_slice_nums tiles, 9 by default, each through the resampler's
+	// fixed query count, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-image.cpp#L594
+	// and
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L4855-L4869.
+	f, err := ParseGGUFFileFromHuggingFace(
+		ctx,
+		"openbmb/MiniCPM-V-2_6-gguf",
+		"mmproj-model-f16.gguf",
+		SkipLargeMetadata())
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+
+	// resampler.query holds the query count and the row width.
+	nPatches := uint64(1)
+	projectionDim := uint64(1)
+	if ti, ok := f.TensorInfos.Get("resampler.query"); ok {
+		nPatches = ti.dim(1)
+		projectionDim = ti.Dimensions[0]
+	}
+
+	want := uint64(5*1024*1024) + uint64(f.Size-f.ModelSize) + 10*nPatches*projectionDim*4
+	if got := uint64(f.EstimateLLaMACppRun().Devices[0].Footprint); got != want {
+		t.Errorf("minicpmv image embedding footprint: got %s, want %s",
+			GGUFBytesScalar(got), GGUFBytesScalar(want))
 	}
 }

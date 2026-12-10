@@ -2020,7 +2020,8 @@ func (rd _GGUFReader) ReadArray(key string) (v GGUFMetadataKVArrayValue, err err
 	if !rd.o.SkipLargeMetadata ||
 		stringx.HasSuffixes(key,
 			".feed_forward_length", ".attention.head_count", ".attention.head_count_kv",
-			".attention.sliding_window", ".attention.sliding_window_pattern", ".expert_used_count") {
+			".attention.sliding_window", ".attention.sliding_window_pattern", ".expert_used_count",
+			".vision.image_grid_pinpoints") {
 		if err := rd.budget.reserve(v.Len, 32); err != nil {
 			return v, err
 		}
