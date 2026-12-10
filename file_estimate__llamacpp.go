@@ -1769,17 +1769,18 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 			a.ClipProjectorType == "mlp_norm" ||
 			a.ClipProjectorType == "ldp" ||
 			a.ClipProjectorType == "ldpv2":
-			// LLaVA 1.6 uses up to 6 patches
+			// The llava-uhd preprocessor slices the image up to max_slice_nums
+			// tiles, 9 by default, so the worst-case image is that many of the
+			// image's own patch count, see
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-image.cpp#L594.
 			if a.ClipVisionMMPatchMergeType != "flat" {
-				patchesMaxSize = 6
+				patchesMaxSize = 9
 			}
 		case a.ClipHasMiniCPMVProjector ||
 			a.ClipProjectorType == "resampler":
-			// MiniCPM-V uses up to 10 patches
-			patchesMaxSize = 10
-		case a.ClipProjectorType == "adapter":
-			// Granite vision uses up to 10 patches + base patch
-			patchesMaxSize = 11
+			// MiniCPM-V slices through the same llava-uhd path, so the same
+			// 9-tile default bounds its resampler outputs.
+			patchesMaxSize = 9
 		}
 
 		if o.LMCMaxProjectedCache != nil {
@@ -1925,7 +1926,10 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 		// Footprint
 		{
 			// Image Embed,
-			// see https://github.com/ggml-org/llama.cpp/blob/0827b2c1da299805288abbd556d869318f2b121e/examples/llava/llava.cpp#L401-L407.
+			// master sizes the buffer from the image's own token count,
+			// out_embd.resize(n_embd_out * n_tokens_out), so the worst case is the
+			// slice count of per-slice tokens rather than a buffer multiplier, see
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd.cpp#L2602-L2610.
 			e.Devices[0].Footprint += GGUFBytesScalar(patchesMaxSize * nPatches * projectionDim * 4 /* float32 size */)
 		}
 
@@ -2061,17 +2065,23 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 				nPositions = projectionDim
 				// The encoder attends over one audio chunk, not the position table's whole
 				// capacity; the two coincide for the whisper family (30s chunks, 1500-row
-				// tables) but not for conformer projectors with 1-second chunks,
-				// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L967-L972,
-				//     https://github.com/ggml-org/llama.cpp/blob/e3546c7948e3af463d0b401e6421d5a4c2faf565/tools/mtmd/clip.cpp#L1611-L1618,
-				//     https://github.com/gpustack/gguf-parser-go/issues/26.
-				audioChunkSeconds := uint64(30)
-				if a.ClipProjectorType == "lfm2a" {
-					audioChunkSeconds = 1
-				}
+				// tables), see
+				// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L967-L972.
+				// The conformer families LFM2A and D1OMNI_A run fixed 30-second chunks
+				// (mtmd_graph_conformer::max_chunk_seconds) whatever table they declare,
+				// see
+				// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L1316-L1327
+				// and
+				// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/models/models.h#L211,
+				// https://github.com/gpustack/gguf-parser-go/issues/26.
 				// One second of 16 kHz audio at hop length 160 is 100 mel frames.
-				if chunkPositions := audioChunkSeconds * 100; nPositions > chunkPositions {
-					nPositions = chunkPositions
+				switch a.ClipAudioProjectorType {
+				case "lfm2a", "d1omni_a":
+					nPositions = 3000
+				default:
+					if chunkPositions := uint64(30) * 100; nPositions > chunkPositions {
+						nPositions = chunkPositions
+					}
 				}
 				nBatch = 1
 				nEmbd = a.ClipAudioEmbeddingLength

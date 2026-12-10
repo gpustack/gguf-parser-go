@@ -268,6 +268,108 @@ func TestGGUFFile_EstimateLLaMACppRun_ProjectorAudioChunked(t *testing.T) {
 	}
 }
 
+func TestGGUFFile_EstimateLLaMACppRun_ProjectorLLaVASliceCount(t *testing.T) {
+	ctx := context.Background()
+
+	// master sizes the image embedding buffer out_embd from the image's own
+	// token count, and an LLaVA-UHD image carries at most max_slice_nums
+	// slices (default 9, plus the overview), see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd.cpp#L2602-L2626
+	// and
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-image.cpp#L594.
+	// The estimator charges exactly that worst case: 9 slices of the image's
+	// own patch count, not the 6-patch worst-case multiplier llava.cpp kept.
+	f, err := ParseGGUFFileFromHuggingFace(
+		ctx,
+		"cjpais/llava-v1.6-vicuna-7b-gguf",
+		"mmproj-model-f16.gguf",
+		SkipLargeMetadata())
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	a := f.Architecture()
+
+	// One 336px tile at patch 14 is 24*24 patches, and mm.2.bias carries the
+	// language model's embedding width.
+	nPatches := uint64(a.ClipVisionImageSize / a.ClipVisionPatchSize)
+	nPatches *= nPatches
+	projectionDim := uint64(1)
+	if ti, ok := f.TensorInfos.Get("mm.2.bias"); ok {
+		projectionDim = ti.Dimensions[0]
+	}
+
+	want := uint64(5*1024*1024) + uint64(f.Size-f.ModelSize) + 9*nPatches*projectionDim*4
+	if got := uint64(f.EstimateLLaMACppRun().Devices[0].Footprint); got != want {
+		t.Errorf("llava image embedding footprint: got %s, want %s",
+			GGUFBytesScalar(got), GGUFBytesScalar(want))
+	}
+}
+
+func TestGGUFFile_EstimateLLaMACppRun_ProjectorAudioConformerChunks(t *testing.T) {
+	ctx := context.Background()
+
+	// LFM2A and D1OMNI_A run fixed 30-second conformer chunks,
+	// mtmd_graph_conformer::max_chunk_seconds: 30 s of 16 kHz audio at a 160
+	// hop is 3000 mel frames, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L1316-L1327
+	// and
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/models/models.h#L211.
+	// The chunk sizes the encoder's rows, not the 1-second slice the old
+	// conformer code charged, and not the whole position table.
+	const nPositions = 3000
+
+	t.Run("lfm2a", func(t *testing.T) {
+		f, err := ParseGGUFFileFromHuggingFace(
+			ctx,
+			"LiquidAI/LFM2.5-Audio-1.5B-GGUF",
+			"mmproj-LFM2.5-Audio-1.5B-F16.gguf",
+			SkipLargeMetadata())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := f.Architecture()
+		e := f.EstimateLLaMACppRun()
+		wantCompute := 3*GGMLTypeF32.RowSizeOf([]uint64{a.ClipAudioEmbeddingLength, nPositions}) +
+			GGMLTypeF32.RowSizeOf([]uint64{nPositions, nPositions, a.ClipAudioAttentionHeadCount})
+		if got := uint64(e.Devices[1].Computation.Compute); got != wantCompute {
+			t.Errorf("lfm2a device compute at 30-second chunks: got %s, want %s",
+				GGUFBytesScalar(got), GGUFBytesScalar(wantCompute))
+		}
+		wantInput := GGMLTypeF32.RowSizeOf([]uint64{a.ClipAudioEmbeddingLength, nPositions})
+		if got := uint64(e.Devices[1].Computation.Input); got != wantInput {
+			t.Errorf("lfm2a device input at 30-second chunks: got %s, want %s",
+				GGUFBytesScalar(got), GGUFBytesScalar(wantInput))
+		}
+	})
+
+	t.Run("d1omni_a", func(t *testing.T) {
+		// D1OMNI_A shares the conformer chunk and declares no position table,
+		// so the chunk itself must size the audio rows instead of charging
+		// nothing.
+		f, err := ParseGGUFFileFromHuggingFace(
+			ctx,
+			"LiquidAI/d1-omni-600M-GGUF",
+			"mmproj-d1-omni-600M-F16.gguf",
+			SkipLargeMetadata())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := f.Architecture()
+		e := f.EstimateLLaMACppRun()
+		wantCompute := GGMLTypeF32.RowSizeOf([]uint64{nPositions, nPositions, a.ClipAudioAttentionHeadCount})
+		if got := uint64(e.Devices[1].Computation.Compute); got < wantCompute {
+			t.Errorf("d1omni device compute at 30-second chunks: got %s, want at least the %s attention matrix",
+				GGUFBytesScalar(got), GGUFBytesScalar(wantCompute))
+		}
+		wantInput := GGMLTypeF32.RowSizeOf([]uint64{a.ClipAudioEmbeddingLength, nPositions})
+		if got := uint64(e.Devices[1].Computation.Input); got < wantInput {
+			t.Errorf("d1omni device input at 30-second chunks: got %s, want at least the %s audio embedding row",
+				GGUFBytesScalar(got), GGUFBytesScalar(wantInput))
+		}
+	})
+}
+
 func TestGGUFFile_EstimateLLaMACppRun_ProjectorConvolutionalEncoder(t *testing.T) {
 	ctx := context.Background()
 

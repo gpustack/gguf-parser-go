@@ -304,6 +304,12 @@ type (
 		//
 		// Only used when Architecture is "clip".
 		ClipHasAudioEncoder bool `json:"clipHasAudioEncoder,omitempty"`
+		// ClipAudioProjectorType is the type of the clip audio projector: the
+		// audio-specific key of a mixed-modality file, or the default key of an
+		// audio-only one.
+		//
+		// Only used when Architecture is "clip" and ClipHasAudioEncoder is true.
+		ClipAudioProjectorType string `json:"clipAudioProjectorType,omitempty"`
 		// ClipAudioEmbeddingLength indicates the embedding length of audio encoder.
 		//
 		// Only used when Architecture is "clip" and ClipHasAudioEncoder is true.
@@ -770,6 +776,9 @@ var _GGUFClipWarmupImages = map[string]_GGUFClipWarmupImage{
 
 func (gf *GGUFFile) clipArchitecture() (ga GGUFArchitecture) {
 	const (
+		clipProjectorTypeKey      = "clip.projector_type"
+		clipAudioProjectorTypeKey = "clip.audio.projector_type"
+
 		hasLLaVAProjectorKey = "clip.has_llava_projector"
 		hasMiniCPMVProjector = "clip.has_minicpmv_projector"
 		miniCPMVVersionKey   = "clip.minicpmv_version"
@@ -936,6 +945,17 @@ func (gf *GGUFFile) clipArchitecture() (ga GGUFArchitecture) {
 	// Audio
 	if v, ok := m[hasAudioEncoderKey]; ok {
 		ga.ClipHasAudioEncoder = v.ValueBool()
+	}
+	// The audio projector type: the audio-specific key of a mixed-modality
+	// file, or the default key of an audio-only one. The single
+	// ClipProjectorType holds the vision type of a mixed-modality file, so the
+	// audio charges need their own view.
+	if v, ok := m[clipAudioProjectorTypeKey]; ok {
+		ga.ClipAudioProjectorType = v.ValueString()
+	} else if ga.ClipHasAudioEncoder {
+		if v, ok := m[clipProjectorTypeKey]; ok {
+			ga.ClipAudioProjectorType = v.ValueString()
+		}
 	}
 	if v, ok := m[audioEmbeddingLengthKey]; ok {
 		ga.ClipAudioEmbeddingLength = ValueNumeric[uint64](v)
