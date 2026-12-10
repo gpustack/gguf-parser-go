@@ -641,6 +641,82 @@ func TestGGUFFile_EstimateLLaMACppRun_NextNPredictLayersKVCache(t *testing.T) {
 	}
 }
 
+func TestGGUFFile_EstimateLLaMACppRun_WeightContextsFollowTrunkLayers(t *testing.T) {
+	ctx := context.Background()
+
+	// The per-buffer-type ggml contexts size tensor overhead * (n_tensors + 1 +
+	// 2 * n_layer()), with n_layer() the trunk count, BlockCount minus
+	// NextNPredictLayers, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model-loader.cpp#L1221-L1250
+	// and https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-hparams.cpp#L362-L364.
+	// Qwen3.6 declares no NextN blocks; declaring one must drop two rope slots
+	// per buffer type from the compute footprint.
+	f, err := ParseGGUFFileFromHuggingFace(
+		ctx,
+		"unsloth/Qwen3.6-27B-GGUF",
+		"Qwen3.6-27B-Q4_K_M.gguf",
+		SkipLargeMetadata())
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+
+	footprint := func() uint64 {
+		return uint64(f.EstimateLLaMACppRun().Devices[0].Computation.Footprint)
+	}
+	before := footprint()
+
+	f.Header.MetadataKV = append(f.Header.MetadataKV, GGUFMetadataKV{
+		Key:       "qwen35.nextn_predict_layers",
+		ValueType: GGUFMetadataValueTypeUint32,
+		Value:     uint32(1),
+	})
+	after := footprint()
+
+	// Two rope slots per buffer type: 2 (buffer count) * 2 * tensor overhead.
+	want := 2 * 2 * GGMLTensorOverhead()
+	if before-after != want {
+		t.Errorf("compute footprint delta for one NextN block: got %d bytes, want %d bytes", before-after, want)
+	}
+}
+
+func TestGGUFFile_EstimateLLaMACppRun_RecurrentInputsGatherRows(t *testing.T) {
+	ctx := context.Background()
+
+	// The recurrent graph input (llm_graph_input_rs) gathers one row index per
+	// recurrent cache slot: s_copy I32 [n_rs], with n_rs the cache's row count
+	// max(1, n_seq_max), see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-graph.h#L323-L364.
+	// The replay pair (rep_n, rep_cols) exists only under rs_replay, which
+	// defaults off, so the host bundle of a recurrent file carries the tokens,
+	// the embeddings, the row indices, and the output ids only.
+	f, err := ParseGGUFFileFromHuggingFace(
+		ctx,
+		"shoumenchougou/RWKV7-G1c-1.5B-GGUF",
+		"rwkv7-g1c-1.5b-Q8_0.gguf",
+		SkipLargeMetadata())
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+
+	const ctxSize, batchSize = 8192, 512
+	e := f.EstimateLLaMACppRun(
+		WithLLaMACppContextSize(ctxSize),
+		WithLLaMACppLogicalBatchSize(batchSize),
+		WithLLaMACppPhysicalBatchSize(batchSize),
+	)
+
+	a := f.Architecture()
+	want := GGMLTypeI32.RowSizeOf([]uint64{batchSize}) +
+		GGMLTypeF32.RowSizeOf([]uint64{a.EmbeddingLength, batchSize}) +
+		GGMLTypeI32.RowSizeOf([]uint64{1}) + // I32 [n_rs], n_seq_max = 1
+		GGMLTypeI32.RowSizeOf([]uint64{batchSize})
+	if got := e.Devices[0].Computation.Input; uint64(got) != want {
+		t.Errorf("recurrent host input bundle: got %s, want %s", got, GGUFBytesScalar(want))
+	}
+}
+
 func TestGGUFFile_EstimateLLaMACppRun_LFM2SlidingWindowKVCache(t *testing.T) {
 	ctx := context.Background()
 

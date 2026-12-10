@@ -1217,8 +1217,14 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 		e.Devices[0].Computation.Footprint += GGUFBytesScalar(4 * 1024 * 1024)
 
 		// GGML context,
-		// see https://github.com/ggml-org/llama.cpp/blob/d6ef0e77dd25f54fb5856af47e3926cf6f36c281/llama.cpp#L5015-L5036.
-		gc := 2 /* buffer count */ * GGMLTensorOverhead() * (uint64(len(gf.TensorInfos)) + 1 + a.BlockCount*3)
+		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model-loader.cpp#L1221-L1250.
+		// One context per buffer type sizes n_tensors + 1 duplicated output
+		// tensor + 2 * n_layer() duplicated rope tensors, with n_layer() the
+		// trunk count (BlockCount minus NextNPredictLayers), see
+		// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-hparams.cpp#L362-L364.
+		// The +n_layer()*256 variant applies only when a loader holds no file
+		// list; the estimator always parses one, so it does not apply.
+		gc := 2 /* buffer count */ * GGMLTensorOverhead() * (uint64(len(gf.TensorInfos)) + 1 + (a.BlockCount-uint64(a.NextNPredictLayers))*2)
 		e.Devices[0].Computation.Footprint += GGUFBytesScalar(gc)
 
 		// Tensor usage,
@@ -1256,9 +1262,17 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 			inpPos    = GGMLTypeI32.RowSizeOf([]uint64{nBatch})                    // I32 [n_batch]
 			inpOutIds = GGMLTypeI32.RowSizeOf([]uint64{nOutputs})                  // I32 [n_outputs],
 			inpKQMask = kqMaskType.RowSizeOf([]uint64{nKV, nBatch})                // [n_kv, n_batch] at the mask type
-			inpSMask  = GGMLTypeF32.RowSizeOf([]uint64{1, nSeq})                   // F32 [1, n_seq]
-			inpSSeq   = GGMLTypeI32.RowSizeOf([]uint64{nSeq, nBatch})              // I32 [n_seq, n_batch]
 		)
+		// The recurrent state input gathers one row index per recurrent cache
+		// slot: s_copy I32 [n_rs], with n_rs the cache's row count max(1,
+		// n_seq_max) at the graph reserve, see
+		// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-graph.h#L323-L364
+		// and https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3231.
+		// The replay pair, rep_n I32 [n_seqs] and rep_cols I32 [n_conv, n_seqs],
+		// appears only under rs_replay, which resolves off by default, see
+		// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-context.cpp#L185-L194,
+		// so the estimator charges none of it.
+		inpRs := GGMLTypeI32.RowSizeOf([]uint64{max(nSeq, 1)}) // I32 [n_rs]
 		switch {
 		// A hybrid architecture holding a KV cache above needs the inputs of its full (self-)attention
 		// layers here as well, otherwise it silently loses `inpPos + inpKQMask`.
@@ -1266,9 +1280,9 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 		// TODO(thxCode): so does a hybrid architecture declaring no interleaving, like Falcon-H1,
 		// but charging it here changes the estimate of architectures shipping today.
 		case a.interleavesAttention():
-			e.Devices[0].Computation.Input = GGUFBytesScalar(inpTokens + inpEmbd + inpPos + inpKQMask + 2*inpSMask + inpSSeq + inpOutIds)
+			e.Devices[0].Computation.Input = GGUFBytesScalar(inpTokens + inpEmbd + inpPos + inpKQMask + inpRs + inpOutIds)
 		case a.AttentionRecurrent:
-			e.Devices[0].Computation.Input = GGUFBytesScalar(inpTokens + inpEmbd + 2*inpSMask + inpSSeq + inpOutIds)
+			e.Devices[0].Computation.Input = GGUFBytesScalar(inpTokens + inpEmbd + inpRs + inpOutIds)
 		default:
 			e.Devices[0].Computation.Input = GGUFBytesScalar(inpTokens + inpEmbd + inpPos + inpKQMask + inpOutIds)
 		}
@@ -1500,7 +1514,7 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 		if a.AttentionCausal {
 			var outInc uint64
 			if a.AttentionRecurrent {
-				outInc += inpSMask + inpSSeq
+				outInc += inpRs
 			}
 			if l, ok := opLs.Get("output_norm.weight"); ok {
 				rs := GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nTokens})
@@ -1899,7 +1913,6 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 			e.Devices[0].Computation.Footprint += GGUFBytesScalar(4 * 1024 * 1024)
 
 			// GGML context,
-			// see https://github.com/ggml-org/llama.cpp/blob/d6ef0e77dd25f54fb5856af47e3926cf6f36c281/llama.cpp#L5015-L5036.
 			gc := 2 /* buffer count */ * GGMLTensorOverhead() * (uint64(len(gf.TensorInfos)) + 1 + a.ClipVisionBlockCount*3)
 			e.Devices[0].Computation.Footprint += GGUFBytesScalar(gc)
 
@@ -2004,7 +2017,6 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 			e.Devices[0].Computation.Footprint += GGUFBytesScalar(4 * 1024 * 1024)
 
 			// GGML context,
-			// see https://github.com/ggml-org/llama.cpp/blob/d6ef0e77dd25f54fb5856af47e3926cf6f36c281/llama.cpp#L5015-L5036.
 			gc := 2 /* buffer count */ * GGMLTensorOverhead() * (uint64(len(gf.TensorInfos)) + 1 + a.ClipAudioBlockCount*3)
 			e.Devices[0].Computation.Footprint += GGUFBytesScalar(gc)
 
