@@ -2023,18 +2023,19 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 				if hasClassEmbd {
 					nPositions += 1
 				}
-				if a.ClipProjectorType == "deepseek4v" {
+				switch {
+				case a.ClipProjectorType == "deepseek4v":
 					// The output tokens carry the solver's cap rather than a grid division,
 					// so the encoder's positions come from the warm-up square's own patch
 					// count, the aligner grid the block layout is built from, see
 					// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L4947-L4953.
 					nPositions = nPatchesHeight * nPatchesWidth
-				} else if a.ClipHasQwen2VLMerger ||
+				case a.ClipHasQwen2VLMerger ||
 					a.ClipProjectorType == "qwen2vl_merger" ||
 					a.ClipProjectorType == "qwen2.5vl_merger" ||
-					a.ClipProjectorType == "qwen2.5o" {
+					a.ClipProjectorType == "qwen2.5o":
 					nPositions *= 4
-				} else if nPatchesMerged > 1 {
+				case nPatchesMerged > 1:
 					// The merged patch count is what the projector emits;
 					// the encoder attends over the patches before the merge.
 					// The class embedding, if any, is a single position and is not merged.
@@ -2592,9 +2593,9 @@ func ClipAligning(x, n uint64) uint64 {
 // https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-image.cpp#L533-L620
 // and
 // https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L186-L187.
-func (a *GGUFArchitecture) clipLLaVAUHDEntryCount() uint64 {
-	if pins := a.ClipVisionImageGridPinpoints; len(pins) >= 2 && len(pins)%2 == 0 && a.ClipVisionImageSize > 0 {
-		slice := uint64(a.ClipVisionImageSize)
+func (ga *GGUFArchitecture) clipLLaVAUHDEntryCount() uint64 {
+	if pins := ga.ClipVisionImageGridPinpoints; len(pins) >= 2 && len(pins)%2 == 0 && ga.ClipVisionImageSize > 0 {
+		slice := uint64(ga.ClipVisionImageSize)
 		maxTiles := uint64(0)
 		for i := 0; i+1 < len(pins); i += 2 {
 			w := ClipAligning(uint64(pins[i]), slice) / slice
@@ -2606,8 +2607,8 @@ func (a *GGUFArchitecture) clipLLaVAUHDEntryCount() uint64 {
 		return 1 + maxTiles
 	}
 	maxSlices := uint64(9)
-	if a.ClipVisionMaxSliceNums > 0 {
-		maxSlices = uint64(a.ClipVisionMaxSliceNums)
+	if ga.ClipVisionMaxSliceNums > 0 {
+		maxSlices = uint64(ga.ClipVisionMaxSliceNums)
 	}
 	return 1 + maxSlices
 }
