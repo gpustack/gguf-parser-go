@@ -911,10 +911,15 @@ func TestParseGGUFFile_QwenSpatialMergeSize(t *testing.T) {
 		{"qwen2.5o merge 3", base("qwen2.5o", u(3)), true},
 		{"ling3vl merge 3", base("ling3vl", u(3)), true},
 		{"dots merge 3", base("dots_ocr", u(3)), false},
+		{"qwen3vl string merge", append(base("qwen3vl_merger", nil),
+			GGUFMetadataKV{Key: "clip.vision.spatial_merge_size", ValueType: GGUFMetadataValueTypeString, Value: "2"}), true},
+		{"qwen3vl bool merge", append(base("qwen3vl_merger", nil),
+			GGUFMetadataKV{Key: "clip.vision.spatial_merge_size", ValueType: GGUFMetadataValueTypeBool, Value: true}), true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := ParseGGUFFile(writeProjectorGGUF(t, tc.kvs))
+			assert.NotPanics(t, func() { _, _ = ParseGGUFFile(writeProjectorGGUF(t, tc.kvs)) })
 			if tc.refused {
 				require.Error(t, err, "a non-2 qwen spatial merge must be refused")
 				assert.Contains(t, err.Error(), "spatial_merge_size")

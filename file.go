@@ -694,6 +694,10 @@ func (gf *GGUFFile) validateMetadata() error {
 			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L668-L673
 			const spatialMergeSizeKey = "clip.vision.spatial_merge_size"
 			if v, ok := gf.Header.MetadataKV.Get(spatialMergeSizeKey); ok && isQwenVisionProjector(gf) {
+				if !v.ValueType.IsNumeric() {
+					return fmt.Errorf("metadata key %q holds a %v, but llama.cpp requires the numeric 2",
+						spatialMergeSizeKey, v.ValueType)
+				}
 				if merge := ValueNumeric[int64](v); merge != 2 {
 					return fmt.Errorf("the %q vision projector declares spatial_merge_size %d, but llama.cpp requires 2",
 						visionProjectorType(gf), merge)
