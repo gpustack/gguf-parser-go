@@ -312,6 +312,15 @@ func TestGGUFFile_EstimateLLaMACppRun_ProjectorLLaVASliceCount(t *testing.T) {
 		t.Errorf("llava image embedding footprint: got %s, want %s",
 			GGUFBytesScalar(got), GGUFBytesScalar(want))
 	}
+
+	// A caller's image-size maximum must not shrink the fixed-tile families:
+	// llama.cpp reserves their declared tile sizes, so the estimate stays
+	// at the native one whatever the caller passes.
+	withMax := f.EstimateLLaMACppRun(WithLLaMACppVisualMaxImageSize(224)).Devices[0].Footprint
+	if withMax != f.EstimateLLaMACppRun().Devices[0].Footprint {
+		t.Errorf("visual max image size 224 moved the llava footprint: got %s, want %s",
+			withMax, f.EstimateLLaMACppRun().Devices[0].Footprint)
+	}
 }
 
 func TestGGUFFile_EstimateLLaMACppRun_ProjectorAudioConformerChunks(t *testing.T) {

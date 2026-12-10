@@ -1757,9 +1757,10 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 			widthMaxSize = heightMaxSize
 			warmupSized = true
 		}
-		if o.LMCVisualMaxImageSize != nil && !warmupSized {
-			// A caller's own maximum still wins over every warm-up square, the
-			// way "--image-max-tokens" does.
+		// A caller's own maximum still wins over every warm-up square, the way
+		// "--image-max-tokens" does, but only on the dynamic-resolution paths:
+		// the fixed-tile families reserve their declared sizes, as llama.cpp does.
+		if o.LMCVisualMaxImageSize != nil && !warmupSized && !a.fixedTilesProjector() {
 			heightMaxSize = uint64(*o.LMCVisualMaxImageSize)
 			widthMaxSize = heightMaxSize
 		}
@@ -2653,6 +2654,21 @@ func ClipAligning(x, n uint64) uint64 {
 // https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-image.cpp#L533-L620
 // and
 // https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L186-L187.
+// fixedTilesProjector reports whether the projector builds its graph from
+// declared fixed image sizes — the LLaVA and MiniCPM-V tile families and the
+// MLP-style and glm-edge projectors — so a caller's image-size maximum does
+// not shrink it.
+func (ga GGUFArchitecture) fixedTilesProjector() bool {
+	return ga.ClipHasLLaVAProjector ||
+		ga.ClipHasMiniCPMVProjector ||
+		ga.ClipProjectorType == "mlp" ||
+		ga.ClipProjectorType == "mlp_norm" ||
+		ga.ClipProjectorType == "ldp" ||
+		ga.ClipProjectorType == "ldpv2" ||
+		ga.ClipProjectorType == "resampler" ||
+		ga.ClipProjectorType == "adapter"
+}
+
 func (ga *GGUFArchitecture) clipLLaVAUHDEntryCount() uint64 {
 	if pins := ga.ClipVisionImageGridPinpoints; len(pins) >= 2 && len(pins)%2 == 0 && ga.ClipVisionImageSize > 0 {
 		slice := uint64(ga.ClipVisionImageSize)
