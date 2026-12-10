@@ -558,6 +558,14 @@ func GetFileType(cm map[GGMLType]int) GGUFFileType {
 		return GGUFFileTypeMostlyTQ2_0
 	case GGMLTypeMXFP4:
 		return GGUFFileTypeMostlyMXFP4
+	case GGMLTypeNVFP4:
+		return GGUFFileTypeMostlyNVFP4
+	case GGMLTypeQ1_0:
+		return GGUFFileTypeMostlyQ1_0
+	case GGMLTypeQ2_0:
+		return GGUFFileTypeMostlyQ2_0
+	case GGMLTypeF8_E4M3:
+		return GGUFFileTypeMostlyF8_E4M3
 	default:
 	}
 	return _GGUFFileTypeCount

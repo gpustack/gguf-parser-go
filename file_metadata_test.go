@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -11,6 +12,32 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestGGUFFile_extractFileTypeWithoutDeclaration(t *testing.T) {
+	// Without the optional general.file_type, the file type comes from the
+	// tensor counter's dominant type, so the reverse mapping must resolve the
+	// 39-42 types instead of reporting Unknown.
+	for _, c := range []struct {
+		typ GGMLType
+		ft  string
+	}{
+		{GGMLTypeNVFP4, "MOSTLY_NVFP4"},
+		{GGMLTypeQ1_0, "MOSTLY_Q1_0"},
+		{GGMLTypeQ2_0, "MOSTLY_Q2_0"},
+		{GGMLTypeF8_E4M3, "MOSTLY_F8_E4M3"},
+	} {
+		t.Run(c.ft, func(t *testing.T) {
+			ti := testTensor{name: "token_embd.weight", dims: []uint64{8}, typ: c.typ}
+			p := filepath.Join(t.TempDir(), "typed.gguf")
+			require.NoError(t, os.WriteFile(p, ggufBytes(nil, []testTensor{ti}, 32, int(c.typ.RowSizeOf([]uint64{8}))), 0o644))
+			f, err := ParseGGUFFile(p)
+			require.NoError(t, err)
+			ft := f.Metadata().FileType
+			assert.Equal(t, c.ft, ft.String())
+			assert.Equal(t, c.typ, ft.GGMLType())
+		})
+	}
+}
 
 func TestGGUFFile_extractFileTypeNewEntries(t *testing.T) {
 	// LLAMA_FTYPE grew the 39-42 entries the GGUFFileType enum follows, see
