@@ -332,7 +332,7 @@ func TestGGUFFile_EstimateLLaMACppRun_HybridInterleavedKVCache(t *testing.T) {
 	// declaring the interleaving with "qwen35moe.full_attention_interval" = 4.
 	// llama.cpp caches a KV for the full (self-)attention layers only,
 	// and a recurrent state for the recurrent layers only,
-	// see https://github.com/ggml-org/llama.cpp/blob/272700b360944e40816a7ea13da8cd723119000a/src/llama-model.cpp#L2176-L2182.
+	// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3482-L3489
 	f, err := ParseGGUFFileFromHuggingFace(
 		ctx,
 		"unsloth/Qwen3.6-35B-A3B-GGUF",
@@ -413,7 +413,7 @@ func TestGGUFFile_EstimateLLaMACppRun_PerLayerKVHeadsKVCache(t *testing.T) {
 	// LFM2 marks its 10 short-convolution layers with zero entries in the per-layer
 	// "lfm2.attention.head_count_kv"; the other 6 layers hold a KV cache with 8 KV heads.
 	// llama.cpp allocates the two caches from complementary per-layer filters,
-	// see https://github.com/ggml-org/llama.cpp/blob/16d222fc5f2c0fdc3d0180e0b772516ec6e2eddd/src/models/lfm2.cpp#L9-L11.
+	// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/lfm2.cpp#L14-L16
 	f, err := ParseGGUFFileFromHuggingFace(
 		ctx,
 		"LiquidAI/LFM2-1.2B-GGUF",
@@ -514,7 +514,7 @@ func TestGGUFFile_EstimateLLaMACppRun_NextNPredictLayersKVCache(t *testing.T) {
 	ctx := context.Background()
 
 	// The hybrid family filters its NextN/MTP blocks out of the main context cache,
-	// see https://github.com/ggml-org/llama.cpp/blob/16d222fc5f2c0fdc3d0180e0b772516ec6e2eddd/src/llama-model.cpp#L2290-L2296.
+	// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3482-L3489
 	// Qwen3.6 declares no NextN blocks; declaring one must uncharge exactly the last
 	// layer, a full (self-)attention one at an interval of 4 over 64 blocks.
 	f, err := ParseGGUFFileFromHuggingFace(
@@ -554,7 +554,7 @@ func TestGGUFFile_EstimateLLaMACppRun_LFM2SlidingWindowKVCache(t *testing.T) {
 	// LFM2 windows its attention layers when it declares a sliding window; the shipped
 	// LFM2-1.2B declares none, so declare one and the 6 attention layers must shrink from
 	// full context rows to windowed rows while the conv layers stay recurrent,
-	// see https://github.com/ggml-org/llama.cpp/blob/16d222fc5f2c0fdc3d0180e0b772516ec6e2eddd/src/models/lfm2.cpp#L24-L29.
+	// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/lfm2.cpp#L38-L43
 	f, err := ParseGGUFFileFromHuggingFace(
 		ctx,
 		"LiquidAI/LFM2-1.2B-GGUF",

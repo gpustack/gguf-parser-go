@@ -9,11 +9,11 @@ import (
 // Types for GGMLType.
 type (
 	// GGMLType is a type of GGML tensor,
-	// see https://github.com/ggml-org/llama.cpp/blob/fd1234cb468935ea087d6929b2487926c3afff4b/ggml/include/ggml.h#L368-L410.
+	// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/ggml/include/ggml.h#L218-L264
 	GGMLType uint32
 
 	// GGMLTypeTrait holds the trait of a GGMLType,
-	// see https://github.com/ggml-org/llama.cpp/blob/fd1234cb468935ea087d6929b2487926c3afff4b/ggml/src/ggml.c#L586-L876.
+	// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/ggml/src/ggml.c#L641-L963
 	GGMLTypeTrait struct {
 		BlockSize uint64 // Original is int, in order to reduce conversion, here we use uint64.
 		TypeSize  uint64 // Original is uint32, in order to reduce conversion, here we use uint64.
@@ -197,7 +197,7 @@ const (
 	GGMLComputationGraphSize = 80
 
 	// GGMLComputationBitsetSize is the size of GGML computation bitset in bytes,
-	// see https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-impl.h#L165.
+	// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/ggml/src/ggml-impl.h#L254-L256
 	GGMLComputationBitsetSize = 4
 )
 
@@ -245,7 +245,7 @@ func GGMLHashSize(base uint64) uint64 {
 }
 
 // GGMLBitsetSize returns the size of the bitset for the given number of bits,
-// see https://github.com/ggml-org/llama.cpp/blob/ec9e0301fef6476df83e94842c3b625501c95566/ggml/src/ggml-impl.h#L166-L171.
+// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/ggml/src/ggml-impl.h#L260-L262
 func GGMLBitsetSize(n uint64) uint64 {
 	return (n + (GGMLComputationBitsetSize*8 - 1)) >> 5
 }

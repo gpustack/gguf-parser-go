@@ -252,13 +252,13 @@ func TestGGUFFile_Architecture_SlidingWindowLayers(t *testing.T) {
 		{
 			// gpt-oss declares its 128-token window but no pattern;
 			// llama.cpp interleaves it with a period of 2,
-			// see https://github.com/ggml-org/llama.cpp/blob/16d222fc5f2c0fdc3d0180e0b772516ec6e2eddd/src/models/openai-moe.cpp#L8-L12.
+			// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/openai-moe.cpp#L6-L9
 			name: "gpt-oss", repo: "ggml-org/gpt-oss-20b-GGUF", file: "gpt-oss-20b-MXFP4.gguf",
 			expectedWindow: 128, expectedPattern: 2, expectedSWALayers: 12,
 		},
 		{
 			// Gemma3n windows with a period of 5, and only its first 20 layers hold a KV cache,
-			// see https://github.com/ggml-org/llama.cpp/blob/16d222fc5f2c0fdc3d0180e0b772516ec6e2eddd/src/models/gemma3n.cpp#L4-L9.
+			// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/gemma3n.cpp#L4-L7
 			name: "gemma3n", repo: "ggml-org/gemma-3n-E4B-it-GGUF", file: "gemma-3n-E4B-it-Q8_0.gguf",
 			expectedWindow: 512, expectedPattern: 5, expectedSWALayers: 28, expectedKVFromStart: 20,
 		},

@@ -75,7 +75,7 @@ type GGUFMetadata struct {
 }
 
 // GGUFFileType is a type of GGUF file,
-// see https://github.com/ggml-org/llama.cpp/blob/fd1234cb468935ea087d6929b2487926c3afff4b/ggml/include/ggml.h#L419-L445,
+// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/ggml/include/ggml.h#L290-L320,
 // and https://github.com/huggingface/huggingface.js/blob/d67a464473ca07fee9811a129e5fac8cc7487098/packages/tasks/src/gguf.ts#L4-L52.
 type GGUFFileType uint32
 

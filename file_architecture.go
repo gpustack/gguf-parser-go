@@ -55,7 +55,7 @@ type (
 		// when the file declares "<architecture>.attention.head_count_kv" as an array.
 		//
 		// A layer with zero KV heads holds no KV cache: it is a recurrent (or attention-free) layer,
-		// see https://github.com/ggml-org/llama.cpp/blob/16d222fc5f2c0fdc3d0180e0b772516ec6e2eddd/src/models/lfm2.cpp#L9-L11.
+		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/lfm2.cpp#L14-L16
 		AttentionHeadCountKVs []uint64 `json:"attentionHeadCountKVs,omitempty"`
 		// AttentionSlidingWindowPattern is the pattern used in the sliding window attention.
 		//
@@ -162,7 +162,7 @@ type (
 		// It comes from the "<architecture>.decision.type" metadata, which the
 		// llama.cpp conversion tools write and llama-server reads to decide
 		// whether the model can serve the "POST /v1/systemone" endpoint,
-		// see https://github.com/ggml-org/llama.cpp/blob/master/gguf-py/gguf/constants.py
+		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/gguf-py/gguf/constants.py#L389-L390
 		// (Keys.Decision.TYPE) and common_get_decision_type.
 		//
 		// Empty means the model declares no decision head with a string value,
@@ -403,7 +403,7 @@ func (ga GGUFArchitecture) interleavesFullAttention() bool {
 
 // interleavesKVHeads returns true if the architecture is hybrid and declares which of its layers
 // are recurrent with zero entries in its per-layer attention.head_count_kv,
-// see https://github.com/ggml-org/llama.cpp/blob/16d222fc5f2c0fdc3d0180e0b772516ec6e2eddd/src/models/kimi-linear.cpp#L15-L19.
+// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/kimi-linear.cpp#L15-L19
 func (ga GGUFArchitecture) interleavesKVHeads() bool {
 	return ga.AttentionHybrid && slices.Contains(ga.AttentionHeadCountKVs, 0)
 }
@@ -429,7 +429,7 @@ func (ga GGUFArchitecture) isSWALayer(i uint64) bool {
 //
 // A hybrid architecture declaring its interleaving holds exactly one of the two per layer,
 // as llama.cpp allocates them from the complementary `filter_attn` and `filter_recr` predicates,
-// see https://github.com/ggml-org/llama.cpp/blob/272700b360944e40816a7ea13da8cd723119000a/src/llama-model.cpp#L2176-L2182.
+// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3482-L3489
 func (ga GGUFArchitecture) memoryKindOfLayer(i uint64) (fullAttention, recurrent bool) {
 	switch {
 	case ga.interleavesKVHeads():
@@ -711,7 +711,7 @@ func (gf *GGUFFile) diffuserArchitecture() (ga GGUFArchitecture) {
 // _GGUFClipProjectorTypeKeys are the metadata keys that can name a projector's type,
 // in the order llama.cpp reads them: the default key first, then the key of the
 // modality it is loading, see
-// https://github.com/ggml-org/llama.cpp/blob/b3c3b96a139d4ef1bdec926ac17aa040981cfc5d/tools/mtmd/clip.cpp#L1255-L1272.
+// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L132-L149
 var _GGUFClipProjectorTypeKeys = []string{
 	"clip.projector_type",
 	"clip.vision.projector_type",
@@ -721,7 +721,7 @@ var _GGUFClipProjectorTypeKeys = []string{
 
 // _GGUFClipVisionRequiredKeys are the sizes llama.cpp reads as required keys of a
 // vision projector, see
-// https://github.com/ggml-org/llama.cpp/blob/c841aeeb8/tools/mtmd/clip.cpp#L1308-L1309.
+// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L185-L186
 var _GGUFClipVisionRequiredKeys = []string{
 	"clip.vision.image_size",
 	"clip.vision.patch_size",
@@ -740,7 +740,7 @@ type _GGUFClipWarmupImage struct {
 // metadata key holds, see
 // https://github.com/ggml-org/llama.cpp/blob/b3c3b96a139d4ef1bdec926ac17aa040981cfc5d/tools/mtmd/clip.cpp#L1513-L1523
 // for pixtral and
-// https://github.com/ggml-org/llama.cpp/blob/b3c3b96a139d4ef1bdec926ac17aa040981cfc5d/tools/mtmd/clip.cpp#L1623-L1641
+// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L660-L691
 // for the Qwen vision family. Every other projector type reserves for the image
 // size it declares, which is already the default.
 var _GGUFClipWarmupImages = map[string]_GGUFClipWarmupImage{
@@ -1201,7 +1201,7 @@ var _GGUFTransformerKeyTypeSpecs = map[string]metadataValueTypeSpec{
 // _GGUFPerLayerArrayKeys are the per-architecture keys llama.cpp reads through
 // get_key_or_arr, which refuses an array whose length differs from the layer
 // count, see
-// https://github.com/ggml-org/llama.cpp/blob/5d7bb89f4719243dc52fe387bcb67c3518256565/src/llama-model.cpp#L1607,L1671-L1680.
+// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model-loader.cpp#L464-L502,L1671-L1680.
 // validateMetadata holds each to that rule. attention.sliding_window is read
 // as a scalar there, so an array of any length stays the reader's to take the
 // first element of.
@@ -1485,7 +1485,7 @@ func (gf *GGUFFile) transformerArchitecture(arch string) (ga GGUFArchitecture) {
 	case "exaone4":
 		// Only the 64-layer EXAONE 4.0 interleaves windows; the count excludes the
 		// NextN blocks, as llama.cpp's n_layer() does,
-		// see https://github.com/ggml-org/llama.cpp/blob/16d222fc5f2c0fdc3d0180e0b772516ec6e2eddd/src/models/exaone4.cpp#L4-L14.
+		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/exaone4.cpp#L4-L13
 		if ga.BlockCount > uint64(ga.NextNPredictLayers) && ga.BlockCount-uint64(ga.NextNPredictLayers) == 64 {
 			if ga.AttentionSlidingWindow == 0 {
 				ga.AttentionSlidingWindow = 4096
@@ -1494,7 +1494,7 @@ func (gf *GGUFFile) transformerArchitecture(arch string) (ga GGUFArchitecture) {
 		}
 	case "gemma3n":
 		// The first 20 layers hold a KV cache, the layers behind reuse those,
-		// see https://github.com/ggml-org/llama.cpp/blob/16d222fc5f2c0fdc3d0180e0b772516ec6e2eddd/src/models/gemma3n.cpp#L9.
+		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/gemma3n.cpp#L7-L13
 		ga.AttentionKVFromStartLayerCount = 20
 	}
 	if v, ok := m[attentionSlidingWindowPatternKey]; ok {
@@ -1523,7 +1523,7 @@ func (gf *GGUFFile) transformerArchitecture(arch string) (ga GGUFArchitecture) {
 		}
 	}
 	// LFM2 windows its attention layers when it declares a window; its recurrent layers hold no KV,
-	// see https://github.com/ggml-org/llama.cpp/blob/16d222fc5f2c0fdc3d0180e0b772516ec6e2eddd/src/models/lfm2.cpp#L24-L29.
+	// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/lfm2.cpp#L38-L43
 	if (arch == "lfm2" || arch == "lfm2moe") && ga.AttentionSlidingWindow > 0 {
 		ga.AttentionSlidingWindowLayers = make([]bool, min(uint64(len(ga.AttentionHeadCountKVs)), maxSaneBlockCount))
 		for i := range ga.AttentionSlidingWindowLayers {
@@ -1539,7 +1539,7 @@ func (gf *GGUFFile) transformerArchitecture(arch string) (ga GGUFArchitecture) {
 	}
 	if v, ok := m[attentionSharedKVLayersKey]; ok && ga.BlockCount > 0 {
 		// Gemma 4 hangs its trailing layers off the leading caches,
-		// see https://github.com/ggml-org/llama.cpp/blob/16d222fc5f2c0fdc3d0180e0b772516ec6e2eddd/src/models/gemma4.cpp#L7-L10.
+		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/gemma4.cpp#L8-L17
 		if shared := ValueNumeric[uint64](v); shared > 0 && shared <= ga.BlockCount {
 			ga.AttentionKVFromStartLayerCount = uint32(ga.BlockCount - shared)
 		}
@@ -1590,7 +1590,7 @@ func (gf *GGUFFile) transformerArchitecture(arch string) (ga GGUFArchitecture) {
 		// see llama_context::encode in llama.cpp.
 		ga.AttentionCausal = ga.Architecture != "t5encoder"
 	}
-	// See https://github.com/ggml-org/llama.cpp/blob/6491d6e4f1caf0ad2221865b4249ae6938a6308c/src/llama-arch.cpp#L1913-L1924.
+	// See https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-arch.cpp#L1481-L1493
 	ga.AttentionRecurrent = slices.Contains([]string{ // TODO(thxCode): calculate this from the metadata.
 		"mamba",
 		"mamba2",
@@ -1604,16 +1604,16 @@ func (gf *GGUFFile) transformerArchitecture(arch string) (ga GGUFArchitecture) {
 	// Prefer the metadata: only the hybrid QWEN3NEXT/QWEN35/QWEN35MOE read
 	// `<architecture>.full_attention_interval`, and its value says which layer is which,
 	// so neither the architecture nor its layer split has to be hardcoded,
-	// see https://github.com/ggml-org/llama.cpp/blob/272700b360944e40816a7ea13da8cd723119000a/src/models/qwen35moe.cpp#L22-L30.
+	// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/qwen35moe.cpp#L20-L26
 	if v, ok := m[fullAttentionIntervalKey]; ok {
 		ga.FullAttentionInterval = ValueNumeric[uint32](v)
 	}
 	// Fall back to the hardcoded list for the hybrid architectures declaring no interval,
-	// see https://github.com/ggml-org/llama.cpp/blob/a57d1bcb3c0165ac87b1f0dbb429839b0da69689/src/llama-arch.cpp#L2029-L2038.
+	// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-arch.cpp#L1495-L1529
 	// Jamba and Granite-Hybrid declare their interleaving per layer in
 	// `<architecture>.attention.head_count_kv`, and so does LFM2, which reaches this list
 	// through that array rather than by name, see interleavesKVHeads and
-	// https://github.com/ggml-org/llama.cpp/blob/272700b360944e40816a7ea13da8cd723119000a/src/models/lfm2.cpp#L9-L11.
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/lfm2.cpp#L14-L16
 	// Falcon-H1 declares none, it runs attention and recurrence in parallel on every layer.
 	ga.AttentionHybrid = ga.FullAttentionInterval > 1 || slices.Contains([]string{
 		"jamba",
@@ -1714,8 +1714,8 @@ func (gf *GGUFFile) transformerArchitecture(arch string) (ga GGUFArchitecture) {
 
 	// A per-layer head_count_kv with zero entries declares the interleaving as well:
 	// the zero layers hold the recurrent state, the other layers a full (self-)attention KV cache,
-	// see https://github.com/ggml-org/llama.cpp/blob/16d222fc5f2c0fdc3d0180e0b772516ec6e2eddd/src/models/lfm2.cpp#L9-L11
-	// and https://github.com/ggml-org/llama.cpp/blob/16d222fc5f2c0fdc3d0180e0b772516ec6e2eddd/src/models/kimi-linear.cpp#L15-L19.
+	// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/lfm2.cpp#L14-L16
+	// and https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/kimi-linear.cpp#L15-L19
 	// The zero layers of a stateless architecture (Deci-style dummy blocks) are attention-free
 	// instead, so becoming hybrid requires a recurrent state.
 	if hasRecurrentState := ga.SSMConvolutionKernel > 0 || ga.SSMStateSize > 0 ||
@@ -1760,7 +1760,7 @@ func (ga GGUFArchitecture) ssmProjectionRows(nTokens uint64) (zx, conv uint64) {
 // ssmConvolutionStateSize is the element count of one sequence's mamba
 // convolution state: the kernel width less one, times the inner and group state
 // widths, and zero for a zero kernel, see llama_hparams::n_embd_r at
-// https://github.com/ggml-org/llama.cpp/blob/c841aeeb8/src/llama-hparams.cpp#L203.
+// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-hparams.cpp#L236-L243
 // Every factor widens to uint64 before the product, as the fields are uint32.
 func (ga GGUFArchitecture) ssmConvolutionStateSize() uint64 {
 	if ga.SSMConvolutionKernel == 0 {
@@ -1773,7 +1773,7 @@ func (ga GGUFArchitecture) ssmConvolutionStateSize() uint64 {
 // without a memory module, so its graph attends over the ubatch only.
 //
 // llama_model::create_memory returns no memory for these architectures, see
-// https://github.com/ggml-org/llama.cpp/blob/c841aeeb8/src/llama-model.cpp#L2206-L2228.
+// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3073-L3094
 // t5encoder builds its whole graph from the same no-cache attention input.
 func (ga GGUFArchitecture) buildsMemorylessGraph() bool {
 	return slices.Contains([]string{
