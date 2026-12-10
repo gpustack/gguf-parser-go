@@ -1150,12 +1150,92 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 		// per-stream ubatch term.
 		swas := GGMLPadding(min(nKV, a.AttentionSlidingWindow*nSeq+uint64(*o.LMCPhysicalBatchSize)), 256)
 
-		// The NextN/MTP blocks of the hybrid family are filtered out of the main context cache,
-		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3482-L3489
-		// and https://github.com/ggml-org/llama.cpp/blob/16d222fc5f2c0fdc3d0180e0b772516ec6e2eddd/src/llama-model.cpp#L2360-L2368;
-		// GLM/DeepSeek-style NextN blocks stay in it.
-		nextNWithoutKV := a.NextNPredictLayers > 0 && (a.interleavesAttention() ||
-			slices.Contains([]string{"step35", "hy-v3", "glm-dsa", "mimo2", "deepseek32"}, a.Architecture))
+		// The main context cache holds the trunk layers for every family that
+		// bounds its caches to the trunk: the generic dense-branch filter and the
+		// explicit DSA, DSV4, GLM5-NEXT, and hybrid branches, with n_layer() the
+		// trunk count,
+		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3586-L3594
+		// (the dense default filter) and its L3117-L3151 (GLM_DSA, DEEPSEEK32),
+		// L3196-L3215 (GLM5_NEXT), L3304-L3341 (DOTS3NOTE, HY_V4_FLASH), and
+		// L3356-L3381 (DEEPSEEK4/41),
+		// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-kv-cache-dsv4.cpp#L966-L968,
+		// and
+		// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-hparams.cpp#L362-L364.
+		// The nemotrons drop the NextN layer without a bound: their filter keys on
+		// n_ff alone, and the MTP block's dense attention and MoE sides leave it in
+		// neither cache,
+		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3475-L3483
+		// and https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/nemotron-h.cpp#L13-L18.
+		// The families with no bound anywhere keep the charge: the graniteswitch
+		// router layer repurposes n_layer_nextn for a layer the trunk attends, the
+		// all-true-filter hybrids keep every layer, the hybrid default filters
+		// split by recurrence alone over every layer, and the HY_V4 non-flash
+		// caches filter nothing,
+		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/granite-switch.cpp#L57-L67,
+		// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3472-L3474,
+		// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-memory-hybrid.cpp#L49-L67,
+		// and https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3262-L3303.
+		// A file that is entirely NextN layers has an empty trunk: the dense
+		// default branch guards its filter with n_layer() > 0 and keeps every
+		// layer, while the trunk-bounded branches above filter unconditionally
+		// and cache nothing,
+		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3586-L3594
+		// (the guard) against
+		// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3483-L3488
+		// and its L3144-L3151 (the unbounded filters).
+		// No MTP-context reservation: the draft cache exists only under speculative
+		// decoding and sizes its layer from the SWA arm,
+		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-kv-cache-iswa.cpp#L68-L81,
+		// so the estimator models the spec-off default and under-reserves for a
+		// speculative user.
+		trunkBoundedCache := a.interleavesAttention() ||
+			slices.Contains([]string{
+				// The Qwen-hybrid branch and the DSA families: their filters bind
+				// unconditionally, whatever the trunk.
+				"step35",
+				"hy-v3",
+				"glm-dsa",
+				"mimo2",
+				"deepseek32",
+				// The explicit trunk-bounding cases.
+				"glm5-next",
+				"dots3note",
+				"hy_v4_flash",
+				"deepseek4",
+				"nemotron_h",
+				"nemotron_h_moe",
+			}, a.Architecture)
+		nextNWithoutKV := a.NextNPredictLayers > 0 &&
+			// A count beyond the block count wraps n_layer() huge, so every layer
+			// stays cached; the parse guard refuses such a file, and this only
+			// serves a post-parse mutation.
+			uint64(a.NextNPredictLayers) <= a.BlockCount &&
+			(trunkBoundedCache || a.BlockCount > uint64(a.NextNPredictLayers)) &&
+			!slices.Contains([]string{
+				// The router layer and the all-true-filter hybrids.
+				"graniteswitch",
+				"falcon-h1",
+				"inkling2",
+				"inkling2_loop",
+				"zaya1",
+				// The hybrid default-filter families and the HY_V4 non-flash,
+				// which bound no cache to the trunk, and MOSHI, which builds its
+				// window cache with no layer filter at all,
+				// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3241-L3260.
+				"jamba",
+				"plamo2",
+				"granitehybrid",
+				"lfm2",
+				"lfm2moe",
+				"lfm3",
+				"metis16",
+				"kimi-linear",
+				"kimi-k3",
+				"bailingmoe3",
+				"raon1",
+				"hy_v4",
+				"moshi",
+			}, a.Architecture)
 
 		charge := func(device int, key, value, parameter uint64) {
 			e.Devices[device].KVCache.Key += GGUFBytesScalar(key)
