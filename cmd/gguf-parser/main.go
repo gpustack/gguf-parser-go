@@ -1333,12 +1333,12 @@ func mainAction(c *cli.Context) error {
 		eopts = append(eopts, WithinLLaMACppMaxContextSize())
 	}
 	if lmcLogicalBatchSize > 0 {
-		eopts = append(eopts, WithLLaMACppLogicalBatchSize(int32(max(32, lmcLogicalBatchSize))))
+		eopts = append(eopts, WithLLaMACppLogicalBatchSize(int32(lmcLogicalBatchSize)))
 	}
 	if lmcPhysicalBatchSize > 0 {
-		if lmcPhysicalBatchSize > lmcLogicalBatchSize {
-			return errors.New("--ubatch-size must be less than or equal to --batch-size")
-		}
+		// The estimator clamps the physical batch to the logical one, like
+		// llama.cpp's min(n_batch, n_ubatch), see
+		// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-context.cpp#L319-L321.
 		eopts = append(eopts, WithLLaMACppPhysicalBatchSize(int32(lmcPhysicalBatchSize)))
 	}
 	if lmcCacheKeyType != "" {

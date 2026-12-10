@@ -477,16 +477,21 @@ func TestGGUFFile_EstimateLLaMACppRun_SlidingWindowKVCache(t *testing.T) {
 	}{
 		{
 			// gpt-oss-20b holds a full KV cache on 12 of its 24 layers (64 MiB each at 32768)
-			// and a 128-token window on the other 12 (about 4.3 MiB each).
+			// and a 128-token window on the other 12: the windowed layers cache
+			// PAD(min(n_kv, n_swa + n_ubatch), 256) = PAD(640, 256) = 768 cells,
+			// 1.5 MiB each, see
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-kv-cache-iswa.cpp#L71-L81
+			// 12*64 + 12*1.5 = 786 MiB.
 			name: "gpt-oss", repo: "ggml-org/gpt-oss-20b-GGUF", file: "gpt-oss-20b-MXFP4.gguf",
-			kvCacheMin: 815 * mib, kvCacheMax: 825 * mib,
+			kvCacheMin: 782 * mib, kvCacheMax: 790 * mib,
 		},
 		{
 			// gemma-3n-E4B holds a full KV cache on 4 of its first 20 layers (64 MiB each at 32768),
-			// a 512-token window on the other 16 (5 MiB each), and nothing on the remaining 15,
-			// which reuse the leading caches.
+			// a 512-token window on the other 16: PAD(min(n_kv, 512 + 512), 256) = 1024
+			// cells, 2 MiB each, and nothing on the remaining 15, which reuse the
+			// leading caches: 4*64 + 16*2 = 288 MiB.
 			name: "gemma3n", repo: "ggml-org/gemma-3n-E4B-it-GGUF", file: "gemma-3n-E4B-it-Q8_0.gguf",
-			kvCacheMin: 330 * mib, kvCacheMax: 342 * mib,
+			kvCacheMin: 284 * mib, kvCacheMax: 292 * mib,
 		},
 	}
 	for _, tc := range cases {
@@ -507,6 +512,94 @@ func TestGGUFFile_EstimateLLaMACppRun_SlidingWindowKVCache(t *testing.T) {
 				t.Errorf("full-size SWA cache: got %s, want more than %s", GGUFBytesScalar(full), GGUFBytesScalar(got))
 			}
 		})
+	}
+}
+
+func TestGGUFFile_EstimateLLaMACppRun_Sub32LogicalBatch(t *testing.T) {
+	ctx := context.Background()
+
+	// llama.cpp deleted the 32-token batch floor it kept for GGML_KQ_MASK_PAD
+	// (ggml PR #17910); the logical batch is only bounded by the context, and the
+	// physical batch follows the logical one, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-context.cpp#L319-L321
+	// A sub-32 logical batch must reach the input rows as given, without the
+	// estimator refusing the default physical batch above it.
+	f, err := ParseGGUFFileFromHuggingFace(ctx, "Qwen/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q8_0.gguf", SkipLargeMetadata())
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+
+	e := f.EstimateLLaMACppRun(WithLLaMACppLogicalBatchSize(4))
+	if e.LogicalBatchSize != 4 {
+		t.Errorf("logical batch size: got %d, want 4", e.LogicalBatchSize)
+	}
+	if e.PhysicalBatchSize != 4 {
+		t.Errorf("physical batch size: got %d, want the logical 4", e.PhysicalBatchSize)
+	}
+
+	// The input rows size at the given batch: tokens, embeddings, positions,
+	// the attention mask over the padded context, and the output ids.
+	a := f.Architecture()
+	want := GGMLTypeI32.RowSizeOf([]uint64{4}) +
+		GGMLTypeF32.RowSizeOf([]uint64{a.EmbeddingLength, 4}) +
+		GGMLTypeI32.RowSizeOf([]uint64{4}) +
+		GGMLTypeF32.RowSizeOf([]uint64{e.ContextSize, 4}) +
+		GGMLTypeI32.RowSizeOf([]uint64{4})
+	if got := e.Devices[0].Computation.Input; uint64(got) != want {
+		t.Errorf("input rows at batch 4: got %s, want %s", got, GGUFBytesScalar(want))
+	}
+}
+
+func TestGGUFFile_EstimateLLaMACppRun_ContextPadsTo256(t *testing.T) {
+	ctx := context.Background()
+
+	// llama.cpp pads the context to 256 unconditionally, whatever the flash
+	// attention setting, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-context.cpp#L394-L401
+	// (PR #17046).
+	f, err := ParseGGUFFileFromHuggingFace(ctx, "Qwen/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q8_0.gguf", SkipLargeMetadata())
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+
+	for _, ctxSize := range []int32{1000, 1056} {
+		want := GGMLPadding(uint64(ctxSize), 256)
+		plain := f.EstimateLLaMACppRun(WithLLaMACppContextSize(ctxSize))
+		if plain.ContextSize != want {
+			t.Errorf("context size at %d without flash attention: got %d, want %d", ctxSize, plain.ContextSize, want)
+		}
+		flash := f.EstimateLLaMACppRun(WithLLaMACppContextSize(ctxSize), WithFlashAttention())
+		if flash.ContextSize != want {
+			t.Errorf("context size at %d with flash attention: got %d, want %d", ctxSize, flash.ContextSize, want)
+		}
+	}
+}
+
+func TestGGUFFile_EstimateLLaMACppRun_MemorylessMaskPadsTo256(t *testing.T) {
+	ctx := context.Background()
+
+	// A memoryless graph attends over the ubatch only and sizes its attention
+	// mask rows as GGML_PAD(n_tokens, 256), padded like the KV cache, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-graph.cpp#L3384-L3386
+	f, err := ParseGGUFFileFromHuggingFace(ctx, "unsloth/bge-small-en-v1.5-GGUF", "bge-small-en-v1.5-f16.gguf", SkipLargeMetadata())
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+
+	e := f.EstimateLLaMACppRun(WithLLaMACppPhysicalBatchSize(100))
+	a := f.Architecture()
+	// The input rows size at the ubatch: tokens, embeddings, positions, the
+	// padded mask, and the output ids.
+	want := GGMLTypeI32.RowSizeOf([]uint64{100}) +
+		GGMLTypeF32.RowSizeOf([]uint64{a.EmbeddingLength, 100}) +
+		GGMLTypeI32.RowSizeOf([]uint64{100}) +
+		GGMLTypeF32.RowSizeOf([]uint64{GGMLPadding(100, 256), 100}) +
+		GGMLTypeI32.RowSizeOf([]uint64{100})
+	if got := e.Devices[0].Computation.Input; uint64(got) != want {
+		t.Errorf("input rows with the padded memoryless mask: got %s, want %s", got, GGUFBytesScalar(want))
 	}
 }
 
@@ -586,12 +679,12 @@ func TestGGUFFile_EstimateLLaMACppRun_LFM2SlidingWindowKVCache(t *testing.T) {
 		t.Errorf("sliding window layers: got %d, want the 6 attention layers", swaLayers)
 	}
 
-	// 6 layers * 512 K elems * 2 (K+V) * 2 bytes over 6144 window rows
-	// (4096 window + 2048 logical batch), plus the constant conv state.
+	// 6 layers * 512 K elems * 2 (K+V) * 2 bytes over 4608 window rows
+	// (4096 window + 512 physical batch), plus the constant conv state.
 	const mib = 1 << 20
 	after := kvCache()
-	if after >= before || after < 72*mib || after > 74*mib {
-		t.Errorf("windowed KV cache: got %s, want within [72 MiB, 74 MiB] and below %s",
+	if after >= before || after < 53*mib || after > 55*mib {
+		t.Errorf("windowed KV cache: got %s, want within [53 MiB, 55 MiB] and below %s",
 			GGUFBytesScalar(after), GGUFBytesScalar(before))
 	}
 }

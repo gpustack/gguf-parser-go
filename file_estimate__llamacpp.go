@@ -195,15 +195,9 @@ func (gf *GGUFFile) EstimateLLaMACppRun(opts ...GGUFRunEstimateOption) (e LLaMAC
 	}
 	if o.LMCLogicalBatchSize == nil {
 		o.LMCLogicalBatchSize = ptr.To(int32(2048))
-	} else {
-		// See https://github.com/ggml-org/llama.cpp/blob/0bf16de07b0692e7df26b9a633e232bbd66e0360/src/llama.cpp#L16519-L16525.
-		o.LMCLogicalBatchSize = ptr.To(max(32, *o.LMCLogicalBatchSize))
 	}
 	if o.LMCPhysicalBatchSize == nil {
 		o.LMCPhysicalBatchSize = ptr.To(int32(512))
-	}
-	if *o.LMCPhysicalBatchSize > *o.LMCLogicalBatchSize {
-		panic("physical batch size must be less than or equal to logical batch size")
 	}
 	if o.LMCSplitMode >= _LLAMACppSplitModeMax {
 		panic("split mode must be less than max")
@@ -901,16 +895,6 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 	// fix by https://github.com/ggml-org/llama.cpp/pull/11047.
 	e.Distributable = true
 
-	// Batch size.
-	e.LogicalBatchSize = *o.LMCLogicalBatchSize
-	e.PhysicalBatchSize = *o.LMCPhysicalBatchSize
-
-	// Padding alignment.
-	paddingAlign := uint64(32)
-	if o.FlashAttention {
-		paddingAlign = 256
-	}
-
 	// Init hyperparameters,
 	// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-graph.cpp#L1761-L1812
 	var (
@@ -929,9 +913,24 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 		if o.LMCInMaxContextSize {
 			nContext = min(nContext, a.MaximumContextLength)
 		}
+		// Resolve the batches against the context: a causal model's logical
+		// batch cannot exceed the context, and the physical batch follows the
+		// logical one, see
+		// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-context.cpp#L319-L321.
+		// llama.cpp deleted the 32-token floor it kept for GGML_KQ_MASK_PAD
+		// (ggml PR #17910), so the batch sizes stay as given beyond it.
+		if a.AttentionCausal && *o.LMCLogicalBatchSize > clampInt32(nContext) {
+			o.LMCLogicalBatchSize = ptr.To(clampInt32(nContext))
+		}
+		o.LMCPhysicalBatchSize = ptr.To(min(*o.LMCPhysicalBatchSize, *o.LMCLogicalBatchSize))
+
+		// Batch size.
+		e.LogicalBatchSize = *o.LMCLogicalBatchSize
+		e.PhysicalBatchSize = *o.LMCPhysicalBatchSize
+
 		// Padding context size,
-		// see https://github.com/ggml-org/llama.cpp/blob/278d0e18469aacf505be18ce790a63c7cc31be26/src/llama.cpp#L19001-L19002.
-		nContext = GGMLPadding(nContext, paddingAlign)
+		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-context.cpp#L394-L401.
+		nContext = GGMLPadding(nContext, 256)
 
 		// Correct token size,
 		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-context.cpp#L1051-L1067
@@ -942,10 +941,15 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 		nKV = nContext
 		if a.buildsMemorylessGraph() {
 			// A memoryless graph attends over the ubatch only: there is no KV
-			// cache, and build_attn_inp_no_cache shapes the attention mask as
-			// [n_tokens, n_tokens], see
-			// https://github.com/ggml-org/llama.cpp/blob/c841aeeb8/src/llama-graph.cpp#L2676-L2698.
-			nKV = nTokens
+			// cache, and build_attn_inp_no_cache sizes the attention mask rows
+			// as GGML_PAD(n_tokens, 256), padded like the KV cache, see
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-graph.cpp#L3384-L3386.
+			// A memoryless SWA graph would build a second [n_kv, n_tokens] mask
+			// beside this one (self_attn_mask_swa), see
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-graph.cpp#L3388-L3394;
+			// no memoryless family declares a sliding window today, so the
+			// estimator charges the one mask.
+			nKV = GGMLPadding(nTokens, 256)
 		}
 
 		e.ContextSize = nContext
@@ -1138,8 +1142,12 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 		}
 
 		// Sliding window attention size,
-		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-kv-cache-iswa.cpp#L71-L81
-		swas := min(nKV, GGMLPadding(a.AttentionSlidingWindow*nSeq+uint64(*o.LMCLogicalBatchSize), paddingAlign))
+		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-kv-cache-iswa.cpp#L71-L81.
+		//
+		// The estimator models the unified cache: llama.cpp's kv_unified
+		// defaults false, and the non-unified case differs only in the
+		// per-stream ubatch term.
+		swas := GGMLPadding(min(nKV, a.AttentionSlidingWindow*nSeq+uint64(*o.LMCPhysicalBatchSize)), 256)
 
 		// The NextN/MTP blocks of the hybrid family are filtered out of the main context cache,
 		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3482-L3489
