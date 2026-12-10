@@ -630,6 +630,39 @@ func TestTensorInfoReaderRejectsRemovedTypes(t *testing.T) {
 	}
 }
 
+func TestParseGGUFFile_F8E4M3Tensor(t *testing.T) {
+	// F8_E4M3 is one byte per element and not quantized, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/ggml/src/ggml.c#L777-L783,
+	// so a tensor of n elements holds exactly n data bytes, and the reader
+	// still refuses the next free id beyond the type count.
+	cases := []struct {
+		name    string
+		typ     uint32
+		refused bool
+	}{
+		{name: "F8_E4M3", typ: 43, refused: false},
+		{name: "the next free id", typ: 44, refused: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ti := testTensor{name: "token_embd.weight", dims: []uint64{300}, typ: GGMLType(tc.typ)}
+			p := filepath.Join(t.TempDir(), "typed.gguf")
+			require.NoError(t, os.WriteFile(p, ggufBytes(nil, []testTensor{ti}, 32, 300), 0o644))
+			f, err := ParseGGUFFile(p)
+			if tc.refused {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, f.TensorInfos, 1)
+			assert.Equal(t, GGMLType(tc.typ), f.TensorInfos[0].Type)
+			// Byte-exact for the declared elements: 300 elements at 1 byte each.
+			assert.Equal(t, uint64(300), f.TensorInfos[0].Bytes())
+			assert.Equal(t, uint64(300), GGMLType(tc.typ).RowSizeOf([]uint64{300}))
+		})
+	}
+}
+
 func TestBytesZeroDimension(t *testing.T) {
 	// A tensor with an empty dimension holds no bytes. The stride arithmetic
 	// subtracts 1 from each dimension, so an unsigned zero wraps to 2^64-1 and

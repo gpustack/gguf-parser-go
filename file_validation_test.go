@@ -41,10 +41,11 @@ func tensorGGUFBytes(kvs []GGUFMetadataKV, tensorCount, padTo, dataBytes int) []
 	return ggufBytes(kvs, tensors, padTo, dataBytes)
 }
 
-// testTensor is an F32 tensor descriptor for ggufBytes.
+// testTensor is a tensor descriptor for ggufBytes, F32 by default.
 type testTensor struct {
 	name string
 	dims []uint64
+	typ  GGMLType
 }
 
 // f32Bytes is the size of a testTensor's data.
@@ -56,9 +57,9 @@ func (t testTensor) f32Bytes() int {
 	return elements * 4
 }
 
-// ggufBytes encodes a GGUF v3 file with the metadata, the F32 tensor
-// descriptors, padding up to padTo bytes from the start when padTo is positive,
-// and dataBytes bytes of tensor data.
+// ggufBytes encodes a GGUF v3 file with the metadata, the tensor descriptors
+// at their declared types, padding up to padTo bytes from the start when padTo
+// is positive, and dataBytes bytes of tensor data.
 func ggufBytes(kvs []GGUFMetadataKV, tensors []testTensor, padTo, dataBytes int) []byte {
 	var b []byte
 	u32 := func(v uint32) { b = binary.LittleEndian.AppendUint32(b, v) }
@@ -95,7 +96,7 @@ func ggufBytes(kvs []GGUFMetadataKV, tensors []testTensor, padTo, dataBytes int)
 		for _, d := range t.dims {
 			u64(d)
 		}
-		u32(0) // GGMLTypeF32
+		u32(uint32(t.typ))
 		u64(0) // offset
 	}
 	if padTo > 0 {
