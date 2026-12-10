@@ -1346,8 +1346,19 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 						convInc += rs
 						continue
 					}
-					// https://github.com/ggml-org/llama.cpp/blob/d6ef0e77dd25f54fb5856af47e3926cf6f36c281/llama.cpp#L10379.
-					rs := GGMLTypeF32.RowSizeOf([]uint64{uint64(a.SSMInnerSize)*nTokens + uint64(a.SSMConvolutionKernel)*uint64(a.SSMInnerSize)*nSeq})
+					// The convolution input is the concatenation of the cached state
+					// columns with the new tokens, per sequence, and its output row is a
+					// separate allocation: {d_conv - 1 + n_seq_tokens, d_inner, n_seqs}
+					// and {n_seq_tokens, d_inner, n_seqs}, where n_seq_tokens is the
+					// per-sequence token count n_tokens / n_seqs, never the batch total,
+					// see
+					// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/mamba-base.cpp#L53-L78
+					// and the per-sequence ubatch split that produces it, see
+					// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-memory-hybrid-iswa.cpp#L71-L84.
+					convStateCols := max(uint64(a.SSMConvolutionKernel), 1) - 1
+					nSeqTokens := nTokens / max(nSeq, 1)
+					rs := GGMLTypeF32.RowSizeOf([]uint64{convStateCols + nSeqTokens, uint64(a.SSMInnerSize), nSeq})
+					rs += GGMLTypeF32.RowSizeOf([]uint64{nSeqTokens, uint64(a.SSMInnerSize), nSeq})
 					convInc += rs
 				}
 				ssmInc := uint64(0)

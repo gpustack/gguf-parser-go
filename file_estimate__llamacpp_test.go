@@ -717,6 +717,57 @@ func TestGGUFFile_EstimateLLaMACppRun_RecurrentInputsGatherRows(t *testing.T) {
 	}
 }
 
+func TestGGUFFile_EstimateLLaMACppRun_MambaConvolutionPerSequence(t *testing.T) {
+	ctx := context.Background()
+
+	// The mamba convolution concatenates the cached state columns with the new
+	// tokens per sequence, {d_conv - 1 + n_seq_tokens, d_inner, n_seqs}, and
+	// its output row {n_seq_tokens, d_inner, n_seqs} is a separate allocation,
+	// where n_seq_tokens is the per-sequence token count n_tokens / n_seqs,
+	// never the batch total, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/mamba-base.cpp#L53-L78
+	// and the per-sequence ubatch split that produces it, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-memory-hybrid-iswa.cpp#L71-L84.
+	// Parallel sequences grow the device compute by the per-sequence rows only:
+	// the convolution state cache columns, the d_conv - 1 concatenated input
+	// columns, and the ssm state columns.
+	f, err := ParseGGUFFileFromHuggingFace(
+		ctx,
+		"QuantFactory/mamba-130m-hf-GGUF",
+		"mamba-130m-hf.Q4_K_M.gguf",
+		SkipLargeMetadata())
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	a := f.Architecture()
+
+	// A batch of 8 keeps the mamba charge above the recurrent compute floor at
+	// every parallel size, so the conv moment shows in the device total.
+	const tokens = 8
+	compute := func(parallel int32) uint64 {
+		return uint64(f.EstimateLLaMACppRun(
+			WithLLaMACppContextSize(tokens),
+			WithLLaMACppLogicalBatchSize(tokens),
+			WithLLaMACppPhysicalBatchSize(tokens),
+			WithParallelSize(parallel),
+		).Devices[1].Computation.Compute)
+	}
+
+	delta := compute(4) - compute(1)
+	// Three more sequences hold the per-sequence columns once each: the
+	// convolution state, the d_conv - 1 input columns, and the ssm state.
+	want := uint64(3) * GGMLTypeF32.RowSizeOf([]uint64{
+		a.ssmConvolutionStateSize() +
+			(uint64(a.SSMConvolutionKernel)-1)*uint64(a.SSMInnerSize) +
+			uint64(a.SSMStateSize)*uint64(a.SSMInnerSize),
+	})
+	if delta != want {
+		t.Errorf("device compute delta for 3 more sequences: got %s, want %s",
+			GGUFBytesScalar(delta), GGUFBytesScalar(want))
+	}
+}
+
 func TestGGUFFile_EstimateLLaMACppRun_LFM2SlidingWindowKVCache(t *testing.T) {
 	ctx := context.Background()
 
