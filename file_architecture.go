@@ -278,6 +278,16 @@ type (
 		//
 		// Only used when Architecture is "clip" and ClipHasVisionEncoder is true.
 		ClipVisionPatchSize uint32 `json:"clipVisionPatchSize,omitempty"`
+		// ClipVisionImageMinPixels is the minimum pixel bound of the images the
+		// vision encoder accepts, when the file declares one.
+		//
+		// Only used when Architecture is "clip" and ClipHasVisionEncoder is true.
+		ClipVisionImageMinPixels uint32 `json:"clipVisionImageMinPixels,omitempty"`
+		// ClipVisionImageMaxPixels is the maximum pixel bound of the images the
+		// vision encoder accepts, when the file declares one.
+		//
+		// Only used when Architecture is "clip" and ClipHasVisionEncoder is true.
+		ClipVisionImageMaxPixels uint32 `json:"clipVisionImageMaxPixels,omitempty"`
 		// ClipVisionMMPatchMergeType indicates the merge type of the vision encoder.
 		//
 		// Only used when Architecture is "clip" and ClipHasVisionEncoder is true.
@@ -727,27 +737,35 @@ var _GGUFClipVisionRequiredKeys = []string{
 	"clip.vision.patch_size",
 }
 
-// _GGUFClipWarmupImage is how llama.cpp sizes the one square image it reserves a
-// dynamic-resolution projector's graph for. TokensPerSide is the square root of
-// the warm-up token count llama.cpp carries for the projector type, and
-// MergeDefault is the patch merge it assumes when the file declares none.
+// _GGUFClipWarmupImage is how llama.cpp sizes the one square image it
+// reserves a dynamic-resolution projector's graph for. TokensMax is the image
+// token count the family caps the square at, and the square's side is
+// ceil(sqrt(TokensMax)) tokens of patch_size * n_merge pixels each, see
+// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.h#L296-L312.
+// MergeDefault is the patch merge the family assumes when the file declares
+// none, and ReadsImageMaxPixels marks the families that read
+// clip.vision.image_max_pixels: a declared bound below the cap shrinks the
+// square.
 type _GGUFClipWarmupImage struct {
-	TokensPerSide uint64
-	MergeDefault  uint64
+	TokensMax           uint64
+	MergeDefault        uint64
+	ReadsImageMaxPixels bool
 }
 
-// _GGUFClipWarmupImages carries llama.cpp's own warm-up token counts, which no
-// metadata key holds, see
-// https://github.com/ggml-org/llama.cpp/blob/b3c3b96a139d4ef1bdec926ac17aa040981cfc5d/tools/mtmd/clip.cpp#L1513-L1523
-// for pixtral and
-// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L660-L691
-// for the Qwen vision family. Every other projector type reserves for the image
-// size it declares, which is already the default.
+// _GGUFClipWarmupImages carries llama.cpp's own warm-up token caps, which no
+// metadata key holds. The Qwen vision family caps the image tokens at 4096
+// over the 46*46 default grid and reads the pixel keys, see
+// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L660-L691;
+// pixtral caps at 1024 tokens and reads no pixel keys, see
+// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L475-L501.
+// Every other projector type reserves for the image size it declares, which
+// is already the default.
 var _GGUFClipWarmupImages = map[string]_GGUFClipWarmupImage{
-	"qwen2vl_merger":   {TokensPerSide: 46, MergeDefault: 2},
-	"qwen2.5vl_merger": {TokensPerSide: 46, MergeDefault: 2},
-	"qwen3vl_merger":   {TokensPerSide: 46, MergeDefault: 2},
-	"pixtral":          {TokensPerSide: 16, MergeDefault: 1},
+	"qwen2vl_merger":   {TokensMax: 46 * 46, MergeDefault: 2, ReadsImageMaxPixels: true},
+	"qwen2.5vl_merger": {TokensMax: 46 * 46, MergeDefault: 2, ReadsImageMaxPixels: true},
+	"qwen3vl_merger":   {TokensMax: 46 * 46, MergeDefault: 2, ReadsImageMaxPixels: true},
+	"qwen2.5o":         {TokensMax: 46 * 46, MergeDefault: 2, ReadsImageMaxPixels: true},
+	"pixtral":          {TokensMax: 1024, MergeDefault: 1},
 }
 
 func (gf *GGUFFile) clipArchitecture() (ga GGUFArchitecture) {
@@ -768,6 +786,8 @@ func (gf *GGUFFile) clipArchitecture() (ga GGUFArchitecture) {
 		visionProjectionDimKey                = "clip.vision.projection_dim"
 		visionProjectorScaleFactorKey         = "clip.vision.projector.scale_factor"
 		visionImageSizeKey                    = "clip.vision.image_size"
+		visionImageMinPixelsKey               = "clip.vision.image_min_pixels"
+		visionImageMaxPixelsKey               = "clip.vision.image_max_pixels"
 		visionPatchSizeKey                    = "clip.vision.patch_size"
 		visionMMPatchMergeTypeKey             = "clip.vision.mm_patch_merge_type"
 		visioSpatialMergeSizeKey              = "clip.vision.spatial_merge_size"
@@ -804,6 +824,8 @@ func (gf *GGUFFile) clipArchitecture() (ga GGUFArchitecture) {
 		visionProjectionDimKey,
 		visionProjectorScaleFactorKey,
 		visionImageSizeKey,
+		visionImageMinPixelsKey,
+		visionImageMaxPixelsKey,
 		visionPatchSizeKey,
 		visionMMPatchMergeTypeKey,
 		visioSpatialMergeSizeKey,
@@ -875,6 +897,14 @@ func (gf *GGUFFile) clipArchitecture() (ga GGUFArchitecture) {
 	}
 	if v, ok := m[visionImageSizeKey]; ok {
 		ga.ClipVisionImageSize = ValueNumeric[uint32](v)
+	}
+	// The pixel bounds are optional; llama.cpp reads them for the dynamic-resolution
+	// families that honor clip.vision.image_max_pixels when sizing the warm-up square.
+	if v, ok := m[visionImageMinPixelsKey]; ok {
+		ga.ClipVisionImageMinPixels = ValueNumeric[uint32](v)
+	}
+	if v, ok := m[visionImageMaxPixelsKey]; ok {
+		ga.ClipVisionImageMaxPixels = ValueNumeric[uint32](v)
 	}
 	if v, ok := m[visionProjectionDimKey]; ok {
 		ga.ClipVisionProjectionDim = ValueNumeric[uint32](v)
@@ -1236,6 +1266,8 @@ var _GGUFClipKeyTypeSpecs = map[string]metadataValueTypeSpec{
 	"clip.vision.attention.layer_norm_epsilon": metadataValueNumeric,
 	"clip.vision.projection_dim":               metadataValueNumeric,
 	"clip.vision.mm_patch_merge_type":          metadataValueString,
+	"clip.vision.image_min_pixels":             metadataValueNumeric,
+	"clip.vision.image_max_pixels":             metadataValueNumeric,
 	"clip.vision.spatial_merge_size":           metadataValueNumeric,
 	"clip.vision.n_wa_pattern":                 metadataValueNumeric,
 	"clip.audio.embedding_length":              metadataValueNumeric,

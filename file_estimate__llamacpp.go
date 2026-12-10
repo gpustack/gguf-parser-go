@@ -1708,35 +1708,54 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 			// See https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L5234-L5392
 			projectionDim uint64 // NB(thxCode): do not sure if there is the correct name.
 		)
-		// See https://github.com/ggml-org/llama.cpp/blob/0827b2c1da299805288abbd556d869318f2b121e/examples/llava/llava.cpp#L397-L411,
-		//     https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L4825-L5206,
+		// See https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L4825-L5206,
 		//     https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L5234-L5392
 		heightMaxSize = uint64(a.ClipVisionImageSize)
 		widthMaxSize = heightMaxSize
-		if a.ClipHasQwen2VLMerger ||
-			a.ClipProjectorType == "qwen2vl_merger" ||
-			a.ClipProjectorType == "qwen2.5vl_merger" ||
-			a.ClipProjectorType == "qwen2.5o" ||
-			a.ClipProjectorType == "pixtral" {
-			// See https://github.com/ggml-org/llama.cpp/blob/ec9e0301fef6476df83e94842c3b625501c95566/tools/mtmd/clip.cpp#L2217.
-			heightMaxSize = uint64(ptr.Deref(o.LMCVisualMaxImageSize, 1024))
+		if o.LMCVisualMaxImageSize != nil &&
+			(a.ClipHasQwen2VLMerger ||
+				a.ClipProjectorType == "qwen2vl_merger" ||
+				a.ClipProjectorType == "qwen2.5vl_merger" ||
+				a.ClipProjectorType == "qwen2.5o" ||
+				a.ClipProjectorType == "pixtral") {
+			// A caller's own maximum still wins over the warm-up square of these
+			// dynamic-resolution families, the way "--image-max-tokens" does.
+			heightMaxSize = uint64(*o.LMCVisualMaxImageSize)
 			widthMaxSize = heightMaxSize
 		}
 		nPatchSize := uint64(a.ClipVisionPatchSize)
 		// A dynamic-resolution projector reserves its graph for one square warm-up
-		// image whose side llama.cpp derives from a token count it carries itself,
-		// not from anything the file declares: sqrt(tokens) * patch_size * n_merge,
-		// see https://github.com/ggml-org/llama.cpp/blob/b3c3b96a139d4ef1bdec926ac17aa040981cfc5d/tools/mtmd/clip-model.h#L204-L209.
+		// image whose side master derives from the image token count it caps the
+		// family at: ceil(sqrt(n_max_tokens)) tokens per side of patch_size *
+		// n_merge pixels, see
+		// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.h#L296-L312.
+		// A declared clip.vision.image_max_pixels below the cap shrinks the
+		// square for the families that read the pixel keys.
 		// That one image is what the graph is reserved from, see
 		// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-subcontext.cpp#L173-L194
-		// A caller's own maximum still wins, the way "--image-max-tokens" does.
 		warmupSized := false
-		if w, ok := _GGUFClipWarmupImages[a.ClipProjectorType]; ok && o.LMCVisualMaxImageSize == nil && nPatchSize > 0 {
-			merge := w.MergeDefault
+		warmup, hasWarmup := _GGUFClipWarmupImages[a.ClipProjectorType]
+		if !hasWarmup && a.ClipHasQwen2VLMerger {
+			// A legacy qwen2vl merger file that names no merger type follows the
+			// family's warm-up derivation.
+			warmup, hasWarmup = _GGUFClipWarmupImages["qwen2vl_merger"]
+		}
+		if hasWarmup && o.LMCVisualMaxImageSize == nil && nPatchSize > 0 {
+			merge := warmup.MergeDefault
 			if a.ClipVisionSpatialMergeSize > 0 {
 				merge = uint64(a.ClipVisionSpatialMergeSize)
 			}
-			heightMaxSize = w.TokensPerSide * nPatchSize * merge
+			tokensMax := warmup.TokensMax
+			if warmup.ReadsImageMaxPixels && a.ClipVisionImageMaxPixels > 0 {
+				// The declared pixel bound converts to tokens over the merged
+				// patch area.
+				patchArea := nPatchSize * nPatchSize * merge * merge
+				if declared := uint64(a.ClipVisionImageMaxPixels) / patchArea; declared < tokensMax {
+					tokensMax = declared
+				}
+			}
+			tokensPerSide := uint64(math.Ceil(math.Sqrt(float64(tokensMax))))
+			heightMaxSize = tokensPerSide * nPatchSize * merge
 			widthMaxSize = heightMaxSize
 			warmupSized = true
 		}

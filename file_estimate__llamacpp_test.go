@@ -1139,6 +1139,109 @@ func TestGGUFFile_EstimateLLaMACppRun_ProjectorPooledPositions(t *testing.T) {
 	}
 }
 
+func TestGGUFFile_EstimateLLaMACppRun_PixtralWarmupTokenCap(t *testing.T) {
+	ctx := context.Background()
+
+	// Pixtral reserves its graph for one square warm-up image derived from the
+	// 1024-token cap it carries itself, 32 tokens per side of patch_size *
+	// n_merge pixels, not from image_max_pixels, which the family never reads,
+	// see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L475-L501
+	// and the warm-up derivation
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.h#L296-L312.
+	f, err := ParseGGUFFileFromHuggingFace(
+		ctx,
+		"ggml-org/pixtral-12b-GGUF",
+		"mmproj-pixtral-12b-f16.gguf",
+		SkipLargeMetadata())
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	a := f.Architecture()
+
+	// The warm-up image is 32 x 32 patches, and the projector emits one
+	// [IMG_BREAK] row between them: 32*32 + 31 positions.
+	nPositions := uint64(32*32 + 32 - 1)
+	want := 4*GGMLTypeF32.RowSizeOf([]uint64{a.ClipVisionEmbeddingLength, nPositions}) +
+		GGMLTypeF32.RowSizeOf([]uint64{nPositions, nPositions, a.ClipVisionAttentionHeadCount})
+	got := uint64(f.EstimateLLaMACppRun().Devices[1].Computation.Compute)
+	if got != want {
+		t.Errorf("pixtral device compute at the 1024-token warm-up: got %s, want %s",
+			GGUFBytesScalar(got), GGUFBytesScalar(want))
+	}
+}
+
+func TestGGUFFile_EstimateLLaMACppRun_Qwen2VLWarmupPixelKeys(t *testing.T) {
+	ctx := context.Background()
+
+	// The Qwen vision family caps the image tokens at 4096 over the 46*46
+	// default grid, and a clip.vision.image_max_pixels the file declares below
+	// the cap shrinks the warm-up square: ceil(sqrt(n_max_tokens)) tokens per
+	// side of patch_size * n_merge pixels, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L660-L691
+	// and
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.h#L296-L312.
+	f, err := ParseGGUFFileFromHuggingFace(
+		ctx,
+		"ggml-org/Qwen2-VL-2B-Instruct-GGUF",
+		"mmproj-Qwen2-VL-2B-Instruct-f16.gguf",
+		SkipLargeMetadata())
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	a := f.Architecture()
+
+	// The encoder attends over the patches before the 2x2 merge, so every
+	// merged token counts four positions.
+	compute := func(tokensPerSide uint64) uint64 {
+		nPositions := 4 * tokensPerSide * tokensPerSide
+		return 4*GGMLTypeF32.RowSizeOf([]uint64{a.ClipVisionEmbeddingLength, nPositions}) +
+			GGMLTypeF32.RowSizeOf([]uint64{nPositions, nPositions, a.ClipVisionAttentionHeadCount})
+	}
+
+	// Without declared pixel keys, the 46*46 default grid stands.
+	if got := uint64(f.EstimateLLaMACppRun().Devices[1].Computation.Compute); got != compute(46) {
+		t.Errorf("qwen2vl device compute without pixel keys: got %s, want %s",
+			GGUFBytesScalar(got), GGUFBytesScalar(compute(46)))
+	}
+
+	// The Qwen2-VL preprocessor bound: 802816 max pixels, 3136 min pixels.
+	// 802816 pixels over the 784-pixel merged patch area is 1024 tokens, so
+	// the warm-up square shrinks to 32 tokens per side.
+	f.Header.MetadataKV = append(f.Header.MetadataKV,
+		GGUFMetadataKV{
+			Key:       "clip.vision.image_min_pixels",
+			ValueType: GGUFMetadataValueTypeUint32,
+			Value:     uint32(3136),
+		},
+		GGUFMetadataKV{
+			Key:       "clip.vision.image_max_pixels",
+			ValueType: GGUFMetadataValueTypeUint32,
+			Value:     uint32(802816),
+		})
+	if got := f.Architecture().ClipVisionImageMaxPixels; got != 802816 {
+		t.Errorf("parser reads clip.vision.image_max_pixels: got %d, want 802816", got)
+	}
+	if got := f.Architecture().ClipVisionImageMinPixels; got != 3136 {
+		t.Errorf("parser reads clip.vision.image_min_pixels: got %d, want 3136", got)
+	}
+	if got := uint64(f.EstimateLLaMACppRun().Devices[1].Computation.Compute); got != compute(32) {
+		t.Errorf("qwen2vl device compute with declared pixel keys: got %s, want %s",
+			GGUFBytesScalar(got), GGUFBytesScalar(compute(32)))
+	}
+
+	// A declared bound above the cap cannot grow the square: master lowers
+	// image_max_pixels to the 46*46 default grid, whatever larger pixel count
+	// the file carries.
+	f.Header.MetadataKV[len(f.Header.MetadataKV)-1].Value = uint32(80281600)
+	if got := uint64(f.EstimateLLaMACppRun().Devices[1].Computation.Compute); got != compute(46) {
+		t.Errorf("qwen2vl device compute with pixel keys above the cap: got %s, want %s",
+			GGUFBytesScalar(got), GGUFBytesScalar(compute(46)))
+	}
+}
+
 func TestGGUFFile_EstimateLLaMACppRun_ProjectorWarmupImage(t *testing.T) {
 	ctx := context.Background()
 
@@ -1158,7 +1261,10 @@ func TestGGUFFile_EstimateLLaMACppRun_ProjectorWarmupImage(t *testing.T) {
 		{"qwen2vl", "ggml-org/Qwen2-VL-2B-Instruct-GGUF", "mmproj-Qwen2-VL-2B-Instruct-f16.gguf", false, 5868.21},
 		{"qwen2.5vl", "ggml-org/Qwen2.5-VL-3B-Instruct-GGUF", "mmproj-Qwen2.5-VL-3B-Instruct-f16.gguf", false, 6147.96},
 		{"qwen3vl", "unsloth/Qwen3-VL-4B-Instruct-GGUF", "mmproj-F16.gguf", false, 5525.50},
-		{"pixtral", "ggml-org/pixtral-12b-GGUF", "mmproj-pixtral-12b-f16.gguf", false, 845.81},
+		// The pixtral figure is derived, not measured: master 279ba5e94 raised
+		// the warm-up from 256 tokens to the 1024-token cap, moving the estimate
+		// off the 845.81 MiB the 256-token warm-up measured on the A40.
+		{"pixtral", "ggml-org/pixtral-12b-GGUF", "mmproj-pixtral-12b-f16.gguf", false, 921.30},
 		// Fixed-resolution control: reserves for the image size it declares, and
 		// must not move.
 		{"gemma3", "ggml-org/gemma-3-4b-it-GGUF", "mmproj-model-f16.gguf", false, 1943.79},
