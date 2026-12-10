@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/davecgh/go-spew/spew"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestGGUFFile_EstimateLLaMACppRun(t *testing.T) {
@@ -315,65 +317,139 @@ func TestGGUFFile_EstimateLLaMACppRun_ProjectorLLaVASliceCount(t *testing.T) {
 func TestGGUFFile_EstimateLLaMACppRun_ProjectorAudioConformerChunks(t *testing.T) {
 	ctx := context.Background()
 
-	// LFM2A and D1OMNI_A run fixed 30-second conformer chunks,
-	// mtmd_graph_conformer::max_chunk_seconds: 30 s of 16 kHz audio at a 160
-	// hop is 3000 mel frames, see
+	// LFM2A and D1OMNI_A run fixed 30-second conformer chunks: 30 s of 16 kHz
+	// audio at a 160 hop is 3000 mel frames, and the centered padding of the
+	// warm-up chunk adds one frame over, see
 	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L1316-L1327
 	// and
-	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/models/models.h#L211.
-	// The chunk sizes the encoder's rows, not the 1-second slice the old
-	// conformer code charged, and not the whole position table.
-	const nPositions = 3000
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/models/models.h#L211,
+	// https://github.com/gpustack/gguf-parser-go/issues/26.
+	// The conformer graph derives every sequence from that frame count itself,
+	// see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/models/conformer.cpp#L5-L46:
+	// three stride-2 convolutions subsample the frames into the attention
+	// sequence, the relative position embedding covers twice that sequence
+	// minus one row, and the first convolution dominates the pre-encode
+	// subsampler together with its bias and relu continuation.
+	const frames = 30*16000/160 + 1
+	seq := uint64(frames)
+	seq = (seq + 1) / 2
+	seq = (seq + 1) / 2
+	seq = (seq + 1) / 2
+	posRows := 2*seq - 1
 
-	t.Run("lfm2a", func(t *testing.T) {
-		f, err := ParseGGUFFileFromHuggingFace(
-			ctx,
-			"LiquidAI/LFM2.5-Audio-1.5B-GGUF",
-			"mmproj-LFM2.5-Audio-1.5B-F16.gguf",
-			SkipLargeMetadata())
-		if err != nil {
-			t.Fatal(err)
-		}
-		a := f.Architecture()
-		e := f.EstimateLLaMACppRun()
-		wantCompute := 3*GGMLTypeF32.RowSizeOf([]uint64{a.ClipAudioEmbeddingLength, nPositions}) +
-			GGMLTypeF32.RowSizeOf([]uint64{nPositions, nPositions, a.ClipAudioAttentionHeadCount})
-		if got := uint64(e.Devices[1].Computation.Compute); got != wantCompute {
-			t.Errorf("lfm2a device compute at 30-second chunks: got %s, want %s",
-				GGUFBytesScalar(got), GGUFBytesScalar(wantCompute))
-		}
-		wantInput := GGMLTypeF32.RowSizeOf([]uint64{a.ClipAudioEmbeddingLength, nPositions})
-		if got := uint64(e.Devices[1].Computation.Input); got != wantInput {
-			t.Errorf("lfm2a device input at 30-second chunks: got %s, want %s",
-				GGUFBytesScalar(got), GGUFBytesScalar(wantInput))
-		}
-	})
+	cases := []struct {
+		name  string
+		repo  string
+		file  string
+		table bool
+	}{
+		// The position table the first case declares holds 16392 rows, which
+		// never sizes anything the graph builds.
+		{"lfm2a", "LiquidAI/LFM2.5-Audio-1.5B-GGUF", "mmproj-LFM2.5-Audio-1.5B-F16.gguf", true},
+		{"d1omni_a", "LiquidAI/d1-omni-600M-GGUF", "mmproj-d1-omni-600M-F16.gguf", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := ParseGGUFFileFromHuggingFace(ctx, tc.repo, tc.file, SkipLargeMetadata())
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := f.Architecture()
 
-	t.Run("d1omni_a", func(t *testing.T) {
-		// D1OMNI_A shares the conformer chunk and declares no position table,
-		// so the chunk itself must size the audio rows instead of charging
-		// nothing.
-		f, err := ParseGGUFFileFromHuggingFace(
-			ctx,
-			"LiquidAI/d1-omni-600M-GGUF",
-			"mmproj-d1-omni-600M-F16.gguf",
-			SkipLargeMetadata())
-		if err != nil {
-			t.Fatal(err)
-		}
-		a := f.Architecture()
-		e := f.EstimateLLaMACppRun()
-		wantCompute := GGMLTypeF32.RowSizeOf([]uint64{nPositions, nPositions, a.ClipAudioAttentionHeadCount})
-		if got := uint64(e.Devices[1].Computation.Compute); got < wantCompute {
-			t.Errorf("d1omni device compute at 30-second chunks: got %s, want at least the %s attention matrix",
-				GGUFBytesScalar(got), GGUFBytesScalar(wantCompute))
-		}
-		wantInput := GGMLTypeF32.RowSizeOf([]uint64{a.ClipAudioEmbeddingLength, nPositions})
-		if got := uint64(e.Devices[1].Computation.Input); got < wantInput {
-			t.Errorf("d1omni device input at 30-second chunks: got %s, want at least the %s audio embedding row",
-				GGUFBytesScalar(got), GGUFBytesScalar(wantInput))
-		}
-	})
+			// The pre-encode channel count comes from the first convolution.
+			channels := uint64(256)
+			if ti, ok := f.TensorInfos.Get("a.conv1d.0.weight"); ok && len(ti.Dimensions) == 4 {
+				channels = ti.Dimensions[3]
+			}
+			nMel := uint64(a.ClipAudioNumMelBins)
+
+			wantCompute := 3*GGMLTypeF32.RowSizeOf([]uint64{a.ClipAudioEmbeddingLength, seq}) +
+				GGMLTypeF32.RowSizeOf([]uint64{seq, seq, a.ClipAudioAttentionHeadCount}) +
+				GGMLTypeF32.RowSizeOf([]uint64{frames, nMel}) +
+				2*GGMLTypeF32.RowSizeOf([]uint64{(nMel + 1) / 2, (frames + 1) / 2, channels}) +
+				2*GGMLTypeF32.RowSizeOf([]uint64{posRows, seq, a.ClipAudioAttentionHeadCount}) +
+				GGMLTypeF32.RowSizeOf([]uint64{a.ClipAudioEmbeddingLength, posRows})
+			wantInput := GGMLTypeF32.RowSizeOf([]uint64{frames, nMel}) +
+				GGMLTypeF32.RowSizeOf([]uint64{512, posRows})
+
+			// The d1omni file carries both towers: the d1omni_v vision encoder
+			// runs its declared 256 px image at patch 16 with a 2x2 scale
+			// factor, so its rows, attention, and raw input join the audio
+			// terms on the same device.
+			if a.ClipProjectorType == "d1omni_v" {
+				grid := uint64(a.ClipVisionImageSize) / uint64(a.ClipVisionPatchSize)
+				pooled := grid / uint64(a.ClipVisionProjectorScaleFactor)
+				visionPatches := pooled * pooled
+				visionPositions := visionPatches * uint64(a.ClipVisionProjectorScaleFactor) * uint64(a.ClipVisionProjectorScaleFactor)
+				wantCompute += 4*GGMLTypeF32.RowSizeOf([]uint64{a.ClipVisionEmbeddingLength, visionPositions}) +
+					GGMLTypeF32.RowSizeOf([]uint64{visionPositions, visionPositions, a.ClipVisionAttentionHeadCount})
+				wantInput += GGMLTypeF32.RowSizeOf([]uint64{uint64(a.ClipVisionImageSize), uint64(a.ClipVisionImageSize), 3}) +
+					GGMLTypeF32.RowSizeOf([]uint64{visionPatches, a.ClipVisionEmbeddingLength}) +
+					GGMLTypeI32.RowSizeOf([]uint64{visionPositions}) +
+					GGMLTypeI32.RowSizeOf([]uint64{visionPatches})
+			}
+
+			e := f.EstimateLLaMACppRun()
+			if got := uint64(e.Devices[1].Computation.Compute); got != wantCompute {
+				t.Errorf("device compute at 30-second chunks: got %s, want %s",
+					GGUFBytesScalar(got), GGUFBytesScalar(wantCompute))
+			}
+			if got := uint64(e.Devices[1].Computation.Input); got != wantInput {
+				t.Errorf("device input at 30-second chunks: got %s, want %s",
+					GGUFBytesScalar(got), GGUFBytesScalar(wantInput))
+			}
+
+			if tc.table {
+				wantCtx := GGMLTensorOverhead()*8192 + GGMLComputationGraphOverhead(8192, false) +
+					4*1024*1024 + GGMLTensorOverhead()*(uint64(len(f.TensorInfos))+1)
+				if got := uint64(e.Devices[0].Computation.Footprint); got != wantCtx {
+					t.Errorf("computation footprint: got %s, want %s",
+						GGUFBytesScalar(got), GGUFBytesScalar(wantCtx))
+				}
+			}
+		})
+	}
+}
+
+func TestGGUFFile_EstimateLLaMACppRun_ProjectorSpatialMergeOverflow(t *testing.T) {
+	// A spatial merge of 2^31 squares past uint64 and wraps the merged patch
+	// area of a 16 px patch to zero, which used to panic the warm-up division.
+	// master refuses the merge only for the Qwen family, so a conforming
+	// lfm3vl file must still estimate without a panic.
+	f, err := ParseGGUFFile(writeProjectorGGUF(t, []GGUFMetadataKV{
+		{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "clip"},
+		{Key: "clip.vision.projector_type", ValueType: GGUFMetadataValueTypeString, Value: "lfm3vl"},
+		{Key: "clip.has_vision_encoder", ValueType: GGUFMetadataValueTypeBool, Value: true},
+		{Key: "clip.vision.image_size", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(512)},
+		{Key: "clip.vision.patch_size", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(16)},
+		{Key: "clip.vision.spatial_merge_size", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1) << 31},
+		{Key: "clip.vision.image_max_pixels", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(16777216)},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.NotPanics(t, func() { f.EstimateLLaMACppRun() })
+}
+
+func TestGGUFFile_ClipPinpointsUnderSkipLargeMetadata(t *testing.T) {
+	ctx := context.Background()
+
+	// The pinpoints stay populated under SkipLargeMetadata: the read
+	// allowlist carries the key, so the llava-uhd entry count keeps the
+	// declared grid.
+	f, err := ParseGGUFFileFromHuggingFace(
+		ctx,
+		"cjpais/llava-v1.6-vicuna-7b-gguf",
+		"mmproj-model-f16.gguf",
+		SkipLargeMetadata())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []uint32{336, 672, 672, 336, 672, 672, 1008, 336, 336, 1008}
+	if got := f.Architecture().ClipVisionImageGridPinpoints; !slices.Equal(got, want) {
+		t.Errorf("pinpoints under SkipLargeMetadata: got %v, want %v", got, want)
+	}
 }
 
 func TestGGUFFile_EstimateLLaMACppRun_ProjectorConvolutionalEncoder(t *testing.T) {

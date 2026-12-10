@@ -2,6 +2,7 @@ package gguf_parser
 
 import (
 	"math"
+	"math/bits"
 	"regexp"
 	"slices"
 	"strconv"
@@ -1743,10 +1744,12 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 			tokensMax := warmup.TokensMax
 			if warmup.ReadsImageMaxPixels && a.ClipVisionImageMaxPixels > 0 {
 				// The declared pixel bound converts to tokens over the merged
-				// patch area.
-				patchArea := nPatchSize * nPatchSize * merge * merge
-				if declared := uint64(a.ClipVisionImageMaxPixels) / patchArea; declared < tokensMax {
-					tokensMax = declared
+				// patch area, which a huge merge would wrap to zero, so the
+				// division only runs on a product that fits.
+				if patchArea, safe := clipMergedPatchArea(nPatchSize, merge); safe {
+					if declared := uint64(a.ClipVisionImageMaxPixels) / patchArea; declared < tokensMax {
+						tokensMax = declared
+					}
 				}
 			}
 			tokensPerSide := uint64(math.Ceil(math.Sqrt(float64(tokensMax))))
@@ -1937,9 +1940,16 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 					} else if a.ClipVisionProjectorScaleFactor > 1 {
 						merge = uint64(a.ClipVisionProjectorScaleFactor)
 					}
-					tokensMax := 46 * 46 * 4 / (merge * merge)
-					if a.ClipVisionImageMaxPixels > 0 {
-						patchArea := nPatchSize * nPatchSize * merge * merge
+					// A merge whose square wraps uint64 bounds nothing, so the
+					// cap falls to zero with the warm-up square.
+					tokensMax := uint64(0)
+					if merge < 1<<32 {
+						tokensMax = 46 * 46 * 4 / (merge * merge)
+					}
+					// The pixel bound converts to tokens over the merged patch area,
+					// which a huge merge would wrap to zero, so the division only
+					// runs on a product that fits.
+					if patchArea, safe := clipMergedPatchArea(nPatchSize, merge); safe && a.ClipVisionImageMaxPixels > 0 {
 						if declared := uint64(a.ClipVisionImageMaxPixels) / patchArea; declared < tokensMax {
 							tokensMax = declared
 						}
@@ -2136,6 +2146,11 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 				nBatch     uint64
 				nEmbd      uint64
 				nHead      uint64
+				// The conformer families carry the mel frame count and the position
+				// embedding rows their graph derives from it.
+				conformer        bool
+				conformerFrames  uint64
+				conformerPosRows uint64
 			)
 			{
 				nPositions = projectionDim
@@ -2150,10 +2165,21 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 				// and
 				// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/models/models.h#L211,
 				// https://github.com/gpustack/gguf-parser-go/issues/26.
-				// One second of 16 kHz audio at hop length 160 is 100 mel frames.
+				// One second of 16 kHz audio at hop length 160 is 100 mel frames, and the
+				// centered padding of the warm-up chunk adds one frame over.
 				switch a.ClipAudioProjectorType {
 				case "lfm2a", "d1omni_a":
-					nPositions = 3000
+					// The conformer graph derives every sequence from the mel frame count
+					// itself: three stride-2 convolutions subsample the frames into the
+					// attention sequence, and the relative position embedding covers twice
+					// that sequence minus one row, see
+					// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/models/conformer.cpp#L5-L9.
+					conformer = true
+					conformerFrames = 30*16000/160 + 1
+					nPositions = (conformerFrames + 1) / 2
+					nPositions = (nPositions + 1) / 2
+					nPositions = (nPositions + 1) / 2
+					conformerPosRows = 2*nPositions - 1
 				default:
 					if chunkPositions := uint64(30) * 100; nPositions > chunkPositions {
 						nPositions = chunkPositions
@@ -2166,6 +2192,15 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 			// First, get the usage of input layer.
 			{
 				inpEmbd := GGMLTypeF32.RowSizeOf([]uint64{nEmbd, nPositions, nBatch}) // F32 [n_embed, n_positions, n_batch]
+				if conformer {
+					// The raw mel input is [frames, n_mel] and the position embedding
+					// input is [512, pos rows], the width master's graph fixes, see
+					// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-graph.cpp#L354-L358
+					// and
+					// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/models/conformer.cpp#L7-L9.
+					inpEmbd = GGMLTypeF32.RowSizeOf([]uint64{conformerFrames, uint64(a.ClipAudioNumMelBins)}) +
+						GGMLTypeF32.RowSizeOf([]uint64{512, conformerPosRows})
+				}
 				e.Devices[idx].Computation.Input += GGUFBytesScalar(inpEmbd)
 			}
 			// Since the steps between transformer layers are serial,
@@ -2176,12 +2211,37 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 				compVcur := GGMLTypeF32.RowSizeOf([]uint64{nEmbd, nPositions})
 				compKcur := GGMLTypeF32.RowSizeOf([]uint64{nEmbd, nPositions})
 				compKQcur := GGMLTypeF32.RowSizeOf([]uint64{nPositions, nPositions, nHead})
-				if o.FlashAttention && nHead > 0 {
+				if !conformer && o.FlashAttention && nHead > 0 {
 					// The audio encoder shares the clip attention graph,
 					// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-graph.cpp#L558-L628
+					// The conformer builds its own relative-position attention and
+					// cannot take the flash path, see
+					// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/models/conformer.cpp#L112-L115.
 					compKQcur = GGMLTypeF16.RowSizeOf([]uint64{nPositions, nPositions})
 				}
-				e.Devices[idx].Computation.Compute += GGUFBytesScalar(compNorm + compVcur + compKcur + compKQcur)
+				compConformer := uint64(0)
+				if conformer {
+					// The pre-encode subsampler dominates the graph: the first stride-2
+					// convolution emits [ceil(n_mel/2), ceil(frames/2), channels] and its
+					// bias and relu continuation doubles it, with the transposed raw
+					// input alive through it, see
+					// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/models/conformer.cpp#L11-L46.
+					// The channel count comes from the convolution weights, 256 in every
+					// conformer family shipped so far.
+					channels := uint64(256)
+					if ti, ok := gf.TensorInfos.Get("a.conv1d.0.weight"); ok && len(ti.Dimensions) == 4 {
+						channels = ti.Dimensions[3]
+					}
+					nMel := uint64(a.ClipAudioNumMelBins)
+					compConformer = GGMLTypeF32.RowSizeOf([]uint64{conformerFrames, nMel}) +
+						2*GGMLTypeF32.RowSizeOf([]uint64{(nMel + 1) / 2, (conformerFrames + 1) / 2, channels})
+					// The relative-position attention adds the rel-shift matrix, the
+					// sequence twice over, and the per-layer position projection, see
+					// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/models/conformer.cpp#L112-L133.
+					compConformer += 2*GGMLTypeF32.RowSizeOf([]uint64{conformerPosRows, nPositions, nHead}) +
+						GGMLTypeF32.RowSizeOf([]uint64{nEmbd, conformerPosRows})
+				}
+				e.Devices[idx].Computation.Compute += GGUFBytesScalar(compNorm + compVcur + compKcur + compKQcur + compConformer)
 			}
 		}
 	}
@@ -2611,4 +2671,26 @@ func (ga *GGUFArchitecture) clipLLaVAUHDEntryCount() uint64 {
 		maxSlices = uint64(ga.ClipVisionMaxSliceNums)
 	}
 	return 1 + maxSlices
+}
+
+// clipMergedPatchArea returns patch_size^2 * merge^2, or false when the
+// product wraps: a huge merge squares past uint64 and a wrapped zero divisor
+// would panic the token conversion that divides by the area.
+func clipMergedPatchArea(patch, merge uint64) (uint64, bool) {
+	if patch == 0 || merge == 0 {
+		return 0, false
+	}
+	patchSq := patch * patch
+	if patchSq/patch != patch {
+		return 0, false
+	}
+	mergeSq := merge * merge
+	if mergeSq/merge != merge {
+		return 0, false
+	}
+	hi, area := bits.Mul64(patchSq, mergeSq)
+	if hi != 0 {
+		return 0, false
+	}
+	return area, true
 }

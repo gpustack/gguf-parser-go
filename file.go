@@ -660,6 +660,45 @@ func (gf *GGUFFile) validateMetadata() error {
 					return fmt.Errorf("the vision projector declares a patch size of %d, but llama.cpp requires 1 to 65535", p)
 				}
 			}
+			// The llava pinpoints carry width-height pairs, and llama.cpp reads them
+			// as an Int32 array of an even length, refusing any other shape before
+			// the preprocessor runs, see
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L222-L231
+			// A negative side would also wrap through uint32 into a huge tile count,
+			// so it is refused with the shape.
+			const gridPinpointsKey = "clip.vision.image_grid_pinpoints"
+			if v, ok := gf.Header.MetadataKV.Get(gridPinpointsKey); ok {
+				refusePinpoints := func(reason string) error {
+					return fmt.Errorf("metadata key %q must hold an even-length Int32 array of width-height pairs, but it %s",
+						gridPinpointsKey, reason)
+				}
+				if v.ValueType != GGUFMetadataValueTypeArray {
+					return refusePinpoints(fmt.Sprintf("holds a %v", v.ValueType))
+				}
+				pinpoints := v.ValueArray()
+				if pinpoints.Type != GGUFMetadataValueTypeInt32 {
+					return refusePinpoints(fmt.Sprintf("holds an array of %v", pinpoints.Type))
+				}
+				if pinpoints.Len%2 != 0 {
+					return refusePinpoints(fmt.Sprintf("holds %d entries", pinpoints.Len))
+				}
+				for _, x := range pinpoints.ValuesInt32() {
+					if x < 0 {
+						return refusePinpoints(fmt.Sprintf("holds the negative side %d", x))
+					}
+				}
+			}
+			// The Qwen vision family builds its 2x2 patch merge into the vision
+			// tower, and llama.cpp refuses a declared spatial_merge_size other
+			// than 2, see
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L668-L673
+			const spatialMergeSizeKey = "clip.vision.spatial_merge_size"
+			if v, ok := gf.Header.MetadataKV.Get(spatialMergeSizeKey); ok && isQwenVisionProjector(gf) {
+				if merge := ValueNumeric[int64](v); merge != 2 {
+					return fmt.Errorf("the %q vision projector declares spatial_merge_size %d, but llama.cpp requires 2",
+						visionProjectorType(gf), merge)
+				}
+			}
 		}
 	}
 
@@ -2236,4 +2275,28 @@ func (rd _GGUFTensorInfoReader) Read() (ti GGUFTensorInfo, err error) {
 	}
 
 	return ti, nil
+}
+
+// visionProjectorType resolves the vision projector type the way master's
+// vision subcontext does: the default key first, then the vision key, see
+// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L130-L149
+func visionProjectorType(gf *GGUFFile) string {
+	for _, key := range []string{"clip.projector_type", "clip.vision.projector_type"} {
+		if v, ok := gf.Header.MetadataKV.Get(key); ok && v.ValueType == GGUFMetadataValueTypeString && v.ValueString() != "" {
+			return v.ValueString()
+		}
+	}
+	return ""
+}
+
+// isQwenVisionProjector reports whether the vision projector belongs to the
+// Qwen merger family, whose vision tower carries a fixed 2x2 patch merge, see
+// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L660-L673
+// The qwen2.5o type maps onto the qwen2.5 vision merger there.
+func isQwenVisionProjector(gf *GGUFFile) bool {
+	switch visionProjectorType(gf) {
+	case "qwen2vl_merger", "qwen2.5vl_merger", "qwen3vl_merger", "qwen2.5o", "ling3vl":
+		return true
+	}
+	return false
 }

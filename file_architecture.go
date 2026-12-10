@@ -1,6 +1,7 @@
 package gguf_parser
 
 import (
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -946,28 +947,40 @@ func (gf *GGUFFile) clipArchitecture() (ga GGUFArchitecture) {
 	}
 	// The pixel bounds are optional; llama.cpp reads them for the dynamic-resolution
 	// families that honor clip.vision.image_max_pixels when sizing the warm-up square.
+	// A negative or over-wide value would wrap through uint32 into a huge bound,
+	// so it reads as absent instead.
 	if v, ok := m[visionImageMinPixelsKey]; ok {
-		ga.ClipVisionImageMinPixels = ValueNumeric[uint32](v)
+		if x, valid := valueUint32(v); valid {
+			ga.ClipVisionImageMinPixels = x
+		}
 	}
 	if v, ok := m[visionImageMaxPixelsKey]; ok {
-		ga.ClipVisionImageMaxPixels = ValueNumeric[uint32](v)
+		if x, valid := valueUint32(v); valid {
+			ga.ClipVisionImageMaxPixels = x
+		}
 	}
 	// The llava-uhd slice cap defaults to 9 when the file declares none, see
 	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.h#L99.
+	// A negative or over-wide cap would wrap through uint32 into a huge entry
+	// count, so it reads as absent and the default stands.
+	ga.ClipVisionMaxSliceNums = 9
 	if v, ok := m[visionImageMaxSliceNumsKey]; ok {
-		ga.ClipVisionMaxSliceNums = ValueNumeric[uint32](v)
-	} else {
-		ga.ClipVisionMaxSliceNums = 9
+		if x, valid := valueUint32(v); valid {
+			ga.ClipVisionMaxSliceNums = x
+		}
 	}
 	if v, ok := m[visionImagePreprocMaxTilesKey]; ok {
-		ga.ClipVisionPreprocMaxTiles = ValueNumeric[uint32](v)
+		if x, valid := valueUint32(v); valid {
+			ga.ClipVisionPreprocMaxTiles = x
+		}
 	}
-	// The pinpoints arrive as a flat Int32 array of width-height pairs; an odd
-	// or non-Int32 array is not a grid and stays unread.
-	if v, ok := m[visionImageGridPinpointsKey]; ok {
-		if v.ValueType == GGUFMetadataValueTypeArray {
-			if av := v.ValueArray(); av.Type == GGUFMetadataValueTypeInt32 && av.Len%2 == 0 {
-				for _, x := range av.ValuesInt32() {
+	// The pinpoints arrive as a flat Int32 array of width-height pairs.
+	// validateMetadata refuses any other shape for a parsed file, and the shape
+	// checks below keep an in-memory file from panicking the read.
+	if v, ok := m[visionImageGridPinpointsKey]; ok && v.ValueType == GGUFMetadataValueTypeArray {
+		if av := v.ValueArray(); av.Type == GGUFMetadataValueTypeInt32 && av.Len%2 == 0 {
+			for _, x := range av.ValuesInt32() {
+				if x >= 0 {
 					ga.ClipVisionImageGridPinpoints = append(ga.ClipVisionImageGridPinpoints, uint32(x))
 				}
 			}
@@ -1010,14 +1023,16 @@ func (gf *GGUFFile) clipArchitecture() (ga GGUFArchitecture) {
 	if v, ok := m[hasAudioEncoderKey]; ok {
 		ga.ClipHasAudioEncoder = v.ValueBool()
 	}
-	// The audio projector type: the audio-specific key of a mixed-modality
-	// file, or the default key of an audio-only one. The single
-	// ClipProjectorType holds the vision type of a mixed-modality file, so the
-	// audio charges need their own view.
-	if v, ok := m[clipAudioProjectorTypeKey]; ok {
-		ga.ClipAudioProjectorType = v.ValueString()
-	} else if ga.ClipHasAudioEncoder {
-		if v, ok := m[clipProjectorTypeKey]; ok {
+	// The audio projector type follows the read order of master's audio
+	// subcontext: the default key first, and only when it is absent or empty
+	// the audio-specific key, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L130-L149.
+	// A mixed-modality file names no default, so each subcontext takes its own
+	// key there; the single ClipProjectorType holds the vision view.
+	if ga.ClipHasAudioEncoder {
+		if v, ok := m[clipProjectorTypeKey]; ok && v.ValueString() != "" {
+			ga.ClipAudioProjectorType = v.ValueString()
+		} else if v, ok := m[clipAudioProjectorTypeKey]; ok {
 			ga.ClipAudioProjectorType = v.ValueString()
 		}
 	}
@@ -1901,4 +1916,15 @@ func (ga GGUFArchitecture) buildsMemorylessGraph() bool {
 		"dream", "llada", "llada-moe", "rnd1",
 		"t5encoder", "wavtokenizer-dec",
 	}, ga.Architecture)
+}
+
+// valueUint32 reads a count whose wrap would inflate an estimate: a negative
+// or over-wide value reads as absent instead of wrapping through uint32 into
+// a huge bound.
+func valueUint32(v GGUFMetadataKV) (uint32, bool) {
+	x := ValueNumeric[int64](v)
+	if x < 0 || x > math.MaxUint32 {
+		return 0, false
+	}
+	return uint32(x), true
 }
