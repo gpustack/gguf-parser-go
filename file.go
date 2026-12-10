@@ -723,6 +723,16 @@ func (gf *GGUFFile) validateMetadata() error {
 			}
 		}
 	}
+	// NextN blocks live inside block_count, and the estimator subtracts the
+	// count from the layer count, so a value beyond the layers would wrap
+	// that subtraction into a huge footprint, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-hparams.cpp#L362-L364.
+	if v, ok := gf.Header.MetadataKV.Get(arch + "." + kvNextNPredictLayers); ok {
+		if n := ValueNumeric[float64](v); n < 0 || n != float64(uint64(n)) || n > float64(blockCount) {
+			return fmt.Errorf("metadata key %q declares %v NextN layers, but the file declares %d layers",
+				arch+"."+kvNextNPredictLayers, n, blockCount)
+		}
+	}
 	for _, key := range sortedKeys(_GGUFClipKeyTypeSpecs) {
 		if err := check(key, _GGUFClipKeyTypeSpecs[key]); err != nil {
 			return err
