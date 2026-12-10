@@ -840,6 +840,10 @@ func projectorGGUFBytes(kvs []GGUFMetadataKV) []byte {
 				switch item := item.(type) {
 				case uint64:
 					u64(item)
+				case int32:
+					u32(uint32(item))
+				case float32:
+					u32(math.Float32bits(item))
 				case bool:
 					if item {
 						b = append(b, 1)

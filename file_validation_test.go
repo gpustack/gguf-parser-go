@@ -725,3 +725,207 @@ func TestGGUFFileCache_SkipsOlderEntries(t *testing.T) {
 	_, err = o.parsedFileCache("remote").Get(url, time.Hour)
 	require.ErrorIs(t, err, ErrGGUFFileCacheMissed)
 }
+
+func TestParseGGUFFile_ProjectorPinpoints(t *testing.T) {
+	// llama.cpp reads the llava pinpoints as an Int32 array of width-height
+	// pairs and refuses any other shape before the preprocessor runs, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L222-L231.
+	// A negative side would wrap through uint32 into a huge tile count, so it
+	// is refused with the shape.
+	base := []GGUFMetadataKV{
+		{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "clip"},
+		{Key: "clip.projector_type", ValueType: GGUFMetadataValueTypeString, Value: "mlp"},
+		{Key: "clip.has_vision_encoder", ValueType: GGUFMetadataValueTypeBool, Value: true},
+		{Key: "clip.vision.image_size", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(336)},
+		{Key: "clip.vision.patch_size", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(14)},
+	}
+	cases := []struct {
+		name    string
+		kv      GGUFMetadataKV
+		refused bool
+	}{
+		{"odd length", GGUFMetadataKV{
+			Key: "clip.vision.image_grid_pinpoints", ValueType: GGUFMetadataValueTypeArray,
+			Value: GGUFMetadataKVArrayValue{Type: GGUFMetadataValueTypeInt32, Array: []any{int32(336)}},
+		}, true},
+		{"float array", GGUFMetadataKV{
+			Key: "clip.vision.image_grid_pinpoints", ValueType: GGUFMetadataValueTypeArray,
+			Value: GGUFMetadataKVArrayValue{Type: GGUFMetadataValueTypeFloat32, Array: []any{float32(336), float32(672)}},
+		}, true},
+		{"scalar", GGUFMetadataKV{
+			Key: "clip.vision.image_grid_pinpoints", ValueType: GGUFMetadataValueTypeInt32, Value: int32(336),
+		}, true},
+		{"negative side", GGUFMetadataKV{
+			Key: "clip.vision.image_grid_pinpoints", ValueType: GGUFMetadataValueTypeArray,
+			Value: GGUFMetadataKVArrayValue{Type: GGUFMetadataValueTypeInt32, Array: []any{int32(-1), int32(-1)}},
+		}, true},
+		{"pairs", GGUFMetadataKV{
+			Key: "clip.vision.image_grid_pinpoints", ValueType: GGUFMetadataValueTypeArray,
+			Value: GGUFMetadataKVArrayValue{Type: GGUFMetadataValueTypeInt32, Array: []any{int32(336), int32(672)}},
+		}, false},
+		{"empty", GGUFMetadataKV{
+			Key: "clip.vision.image_grid_pinpoints", ValueType: GGUFMetadataValueTypeArray,
+			Value: GGUFMetadataKVArrayValue{Type: GGUFMetadataValueTypeInt32, Array: []any{}},
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := ParseGGUFFile(writeProjectorGGUF(t, append(slices.Clone(base), tc.kv)))
+			if tc.refused {
+				require.Error(t, err, "a malformed pinpoints array must be refused")
+				assert.Contains(t, err.Error(), "clip.vision.image_grid_pinpoints")
+				return
+			}
+			require.NoError(t, err)
+			if tc.name == "pairs" {
+				assert.Equal(t, []uint32{336, 672}, f.Architecture().ClipVisionImageGridPinpoints)
+			}
+			if tc.name == "empty" {
+				assert.Empty(t, f.Architecture().ClipVisionImageGridPinpoints)
+			}
+		})
+	}
+}
+
+func TestParseGGUFFile_ProjectorSliceAndTileKeys(t *testing.T) {
+	// The llava-uhd slice cap defaults to 9 when the file declares none, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.h#L99.
+	// A negative or over-wide count would wrap through uint32 into a huge
+	// entry count, so it reads as absent and the default stands.
+	base := []GGUFMetadataKV{
+		{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "clip"},
+		{Key: "clip.projector_type", ValueType: GGUFMetadataValueTypeString, Value: "mlp"},
+		{Key: "clip.has_vision_encoder", ValueType: GGUFMetadataValueTypeBool, Value: true},
+		{Key: "clip.vision.image_size", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(336)},
+		{Key: "clip.vision.patch_size", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(14)},
+	}
+	cases := []struct {
+		name  string
+		kv    *GGUFMetadataKV
+		slice uint32
+		tiles uint32
+	}{
+		{"defaults", nil, 9, 0},
+		{"declared", &GGUFMetadataKV{
+			Key: "clip.vision.max_slice_nums", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(12),
+		}, 12, 0},
+		{"declared tiles", &GGUFMetadataKV{
+			Key: "clip.vision.preproc_max_tiles", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(6),
+		}, 9, 6},
+		{"negative slice", &GGUFMetadataKV{
+			Key: "clip.vision.max_slice_nums", ValueType: GGUFMetadataValueTypeInt32, Value: int32(-1),
+		}, 9, 0},
+		{"negative tiles", &GGUFMetadataKV{
+			Key: "clip.vision.preproc_max_tiles", ValueType: GGUFMetadataValueTypeInt32, Value: int32(-1),
+		}, 9, 0},
+		{"over-wide slice", &GGUFMetadataKV{
+			Key: "clip.vision.max_slice_nums", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(1) << 33,
+		}, 9, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kvs := slices.Clone(base)
+			if tc.kv != nil {
+				kvs = append(kvs, *tc.kv)
+			}
+			f, err := ParseGGUFFile(writeProjectorGGUF(t, kvs))
+			require.NoError(t, err)
+			a := f.Architecture()
+			assert.Equal(t, tc.slice, a.ClipVisionMaxSliceNums)
+			assert.Equal(t, tc.tiles, a.ClipVisionPreprocMaxTiles)
+		})
+	}
+}
+
+func TestParseGGUFFile_AudioProjectorTypePrecedence(t *testing.T) {
+	// master's audio subcontext reads the default clip.projector_type first
+	// and only falls back to the audio-specific key when the default is
+	// absent or empty, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L130-L149.
+	base := func(projType, audioType string) []GGUFMetadataKV {
+		kvs := []GGUFMetadataKV{
+			{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "clip"},
+			{Key: "clip.has_audio_encoder", ValueType: GGUFMetadataValueTypeBool, Value: true},
+		}
+		if projType != "" {
+			kvs = append(kvs, GGUFMetadataKV{Key: "clip.projector_type", ValueType: GGUFMetadataValueTypeString, Value: projType})
+		}
+		if audioType != "" {
+			kvs = append(kvs, GGUFMetadataKV{Key: "clip.audio.projector_type", ValueType: GGUFMetadataValueTypeString, Value: audioType})
+		}
+		return kvs
+	}
+	cases := []struct {
+		name  string
+		kvs   []GGUFMetadataKV
+		audio string
+	}{
+		{"default wins", base("ultravox", "qwen2a"), "ultravox"},
+		{"empty default falls back", append([]GGUFMetadataKV{
+			{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "clip"},
+			{Key: "clip.has_audio_encoder", ValueType: GGUFMetadataValueTypeBool, Value: true},
+			{Key: "clip.projector_type", ValueType: GGUFMetadataValueTypeString, Value: ""},
+		}, GGUFMetadataKV{Key: "clip.audio.projector_type", ValueType: GGUFMetadataValueTypeString, Value: "qwen2a"}), "qwen2a"},
+		{"no default", base("", "qwen2a"), "qwen2a"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := ParseGGUFFile(writeProjectorGGUF(t, tc.kvs))
+			require.NoError(t, err)
+			assert.Equal(t, tc.audio, f.Architecture().ClipAudioProjectorType)
+		})
+	}
+}
+
+func TestParseGGUFFile_QwenSpatialMergeSize(t *testing.T) {
+	// The Qwen vision family builds its 2x2 patch merge into the vision tower,
+	// and llama.cpp refuses a declared spatial_merge_size other than 2, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L668-L673.
+	// The bound covers the qwen2.5o type master maps onto the qwen2.5 vision
+	// merger, and no other family: a huge merge elsewhere only skips the
+	// pixel-bound conversion.
+	base := func(projType string, merge *uint32) []GGUFMetadataKV {
+		kvs := []GGUFMetadataKV{
+			{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "clip"},
+			{Key: "clip.vision.projector_type", ValueType: GGUFMetadataValueTypeString, Value: projType},
+			{Key: "clip.has_vision_encoder", ValueType: GGUFMetadataValueTypeBool, Value: true},
+			{Key: "clip.vision.image_size", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(768)},
+			{Key: "clip.vision.patch_size", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(16)},
+		}
+		if merge != nil {
+			kvs = append(kvs, GGUFMetadataKV{Key: "clip.vision.spatial_merge_size", ValueType: GGUFMetadataValueTypeUint32, Value: *merge})
+		}
+		return kvs
+	}
+	u := func(v uint32) *uint32 { return &v }
+	cases := []struct {
+		name    string
+		kvs     []GGUFMetadataKV
+		refused bool
+	}{
+		{"qwen3vl merge 2", base("qwen3vl_merger", u(2)), false},
+		{"qwen3vl no merge key", base("qwen3vl_merger", nil), false},
+		{"qwen3vl merge 3", base("qwen3vl_merger", u(3)), true},
+		{"qwen2vl merge 3", base("qwen2vl_merger", u(3)), true},
+		{"qwen2.5vl merge 3", base("qwen2.5vl_merger", u(3)), true},
+		{"qwen2.5o merge 3", base("qwen2.5o", u(3)), true},
+		{"ling3vl merge 3", base("ling3vl", u(3)), true},
+		{"dots merge 3", base("dots_ocr", u(3)), false},
+		{"qwen3vl string merge", append(base("qwen3vl_merger", nil),
+			GGUFMetadataKV{Key: "clip.vision.spatial_merge_size", ValueType: GGUFMetadataValueTypeString, Value: "2"}), true},
+		{"qwen3vl bool merge", append(base("qwen3vl_merger", nil),
+			GGUFMetadataKV{Key: "clip.vision.spatial_merge_size", ValueType: GGUFMetadataValueTypeBool, Value: true}), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseGGUFFile(writeProjectorGGUF(t, tc.kvs))
+			assert.NotPanics(t, func() { _, _ = ParseGGUFFile(writeProjectorGGUF(t, tc.kvs)) })
+			if tc.refused {
+				require.Error(t, err, "a non-2 qwen spatial merge must be refused")
+				assert.Contains(t, err.Error(), "spatial_merge_size")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
