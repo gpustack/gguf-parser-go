@@ -1928,3 +1928,33 @@ func TestGGUFFile_EstimateLLaMACppRun_MiniCPMVSliceCount(t *testing.T) {
 			GGUFBytesScalar(got), GGUFBytesScalar(want))
 	}
 }
+
+func TestGGUFFile_EstimateLLaMACppRun_ProjectorGGMLContext(t *testing.T) {
+	ctx := context.Background()
+
+	// master loads a projector into one no-alloc ggml context sized for every
+	// tensor header plus one spare, with no rope duplication term, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L1545-L1550.
+	// The compute metadata and the scheduler reservation keep their own terms,
+	// see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-subcontext.cpp#L178-L180
+	// and
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-context.cpp#L752-L767.
+	f, err := ParseGGUFFileFromHuggingFace(
+		ctx,
+		"ggml-org/gemma-3-4b-it-GGUF",
+		"mmproj-model-f16.gguf",
+		SkipLargeMetadata())
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+
+	const maxNodes = 8192
+	want := GGMLTensorOverhead()*maxNodes + GGMLComputationGraphOverhead(maxNodes, false) +
+		4*1024*1024 + GGMLTensorOverhead()*(uint64(len(f.TensorInfos))+1)
+	if got := uint64(f.EstimateLLaMACppRun().Devices[0].Computation.Footprint); got != want {
+		t.Errorf("projector computation footprint: got %s, want %s",
+			GGUFBytesScalar(got), GGUFBytesScalar(want))
+	}
+}

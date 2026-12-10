@@ -2003,7 +2003,10 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 			e.Devices[0].Computation.Footprint += GGUFBytesScalar(4 * 1024 * 1024)
 
 			// GGML context,
-			gc := 2 /* buffer count */ * GGMLTensorOverhead() * (uint64(len(gf.TensorInfos)) + 1 + a.ClipVisionBlockCount*3)
+			// master loads a projector into one no-alloc context holding every
+			// tensor header plus one spare, with no rope duplication term, see
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L1545-L1550.
+			gc := GGMLTensorOverhead() * (uint64(len(gf.TensorInfos)) + 1)
 			e.Devices[0].Computation.Footprint += GGUFBytesScalar(gc)
 
 			// Tensor usage.
@@ -2120,7 +2123,10 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 			e.Devices[0].Computation.Footprint += GGUFBytesScalar(4 * 1024 * 1024)
 
 			// GGML context,
-			gc := 2 /* buffer count */ * GGMLTensorOverhead() * (uint64(len(gf.TensorInfos)) + 1 + a.ClipAudioBlockCount*3)
+			// master loads a projector into one no-alloc context holding every
+			// tensor header plus one spare, with no rope duplication term, see
+			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L1545-L1550.
+			gc := GGMLTensorOverhead() * (uint64(len(gf.TensorInfos)) + 1)
 			e.Devices[0].Computation.Footprint += GGUFBytesScalar(gc)
 
 			// Tensor usage.
