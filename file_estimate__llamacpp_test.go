@@ -838,17 +838,23 @@ func TestGGUFFile_EstimateLLaMACppRun_NextNPredictLayersKVCache(t *testing.T) {
 func TestGGUFFile_EstimateLLaMACppRun_NextNContextCacheMatrix(t *testing.T) {
 	ctx := context.Background()
 
-	// The main context cache holds the trunk layers only: llama.cpp filters the
-	// NextN/MTP blocks out for every family declaring them, at the generic dense
-	// filter and at the explicit DSA, DSV4, GLM5-NEXT, and interleaved-hybrid
-	// branches, see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3586-L3594
+	// The main context cache holds the trunk layers for every family that
+	// bounds its caches to the trunk, at the generic dense filter and at the
+	// explicit DSA, DSV4, GLM5-NEXT, and interleaved-hybrid branches, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3586-L3594
 	// and its L3117-L3151 (GLM_DSA, DEEPSEEK32), L3196-L3215 (GLM5_NEXT),
 	// L3304-L3341 (DOTS3NOTE, HY_V4_FLASH), and L3356-L3381 (DEEPSEEK4/41).
-	// The graniteswitch router layer and the all-true-filter hybrids stay
-	// charged, see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/granite-switch.cpp#L57-L67
-	// and https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3472-L3475,
-	// and a file of NextN layers only has an empty trunk and excludes nothing.
-	// No MTP-context reservation joins the drop: the draft cache exists only
+	// The nemotrons drop the NextN layer through their n_ff-keyed filter, and
+	// the families with no bound anywhere keep the charge: the graniteswitch
+	// router layer, the all-true-filter hybrids, the hybrid default filters
+	// split by recurrence alone, and the HY_V4 non-flash, see
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3475-L3483,
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/granite-switch.cpp#L57-L67,
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3472-L3474,
+	// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-memory-hybrid.cpp#L49-L67,
+	// and https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3262-L3303.
+	// A file of NextN layers only has an empty trunk and excludes nothing, and
+	// no MTP-context reservation joins the drop: the draft cache exists only
 	// under speculative decoding.
 	//
 	// Qwen3.6-27B is a 64-block interleaved hybrid at an interval of 4 with 4 KV
@@ -925,6 +931,21 @@ func TestGGUFFile_EstimateLLaMACppRun_NextNContextCacheMatrix(t *testing.T) {
 		{"falcon-h1 (all-true filter)", "falcon-h1", false, 1, false},
 		{"inkling2 (all-true filter)", "inkling2", false, 1, false},
 		{"zaya1 (all-true filter)", "zaya1", false, 1, false},
+		// The no-bound families: the hybrid default filters split by recurrence
+		// alone over every layer, and the HY_V4 non-flash caches filter nothing,
+		// so their NextN layers stay charged too.
+		{"jamba (default filter)", "jamba", false, 1, false},
+		{"plamo2 (default filter)", "plamo2", false, 1, false},
+		{"granitehybrid (default filter)", "granitehybrid", false, 1, false},
+		{"lfm2 (default filter)", "lfm2", false, 1, false},
+		{"lfm2moe (default filter)", "lfm2moe", false, 1, false},
+		{"lfm3 (default filter)", "lfm3", false, 1, false},
+		{"metis16 (default filter)", "metis16", false, 1, false},
+		{"kimi-linear (default filter)", "kimi-linear", false, 1, false},
+		{"kimi-k3 (default filter)", "kimi-k3", false, 1, false},
+		{"bailingmoe3 (default filter)", "bailingmoe3", false, 1, false},
+		{"raon1 (default filter)", "raon1", false, 1, false},
+		{"hy_v4 (no filter)", "hy_v4", false, 1, false},
 		// The all-NextN edge: an empty trunk excludes nothing.
 		{"all-NextN file (empty trunk)", "", true, 64, false},
 	}
