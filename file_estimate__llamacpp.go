@@ -1150,12 +1150,37 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 		// per-stream ubatch term.
 		swas := GGMLPadding(min(nKV, a.AttentionSlidingWindow*nSeq+uint64(*o.LMCPhysicalBatchSize)), 256)
 
-		// The NextN/MTP blocks of the hybrid family are filtered out of the main context cache,
-		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3482-L3489
-		// and https://github.com/ggml-org/llama.cpp/blob/16d222fc5f2c0fdc3d0180e0b772516ec6e2eddd/src/llama-model.cpp#L2360-L2368;
-		// GLM/DeepSeek-style NextN blocks stay in it.
-		nextNWithoutKV := a.NextNPredictLayers > 0 && (a.interleavesAttention() ||
-			slices.Contains([]string{"step35", "hy-v3", "glm-dsa", "mimo2", "deepseek32"}, a.Architecture))
+		// The main context cache holds the trunk layers only: llama.cpp filters the
+		// NextN/MTP blocks out for every family declaring them, through the generic
+		// dense-branch filter and the explicit DSA, DSV4, GLM5-NEXT, and hybrid
+		// branches, with n_layer() the trunk count,
+		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3586-L3594
+		// (the dense default filter) and its L3117-L3151 (GLM_DSA, DEEPSEEK32),
+		// L3196-L3215 (GLM5_NEXT), L3304-L3341 (DOTS3NOTE, HY_V4_FLASH), and
+		// L3356-L3381 (DEEPSEEK4/41),
+		// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-kv-cache-dsv4.cpp#L966-L968,
+		// and
+		// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-hparams.cpp#L362-L364.
+		// Three groups stay charged: a file that is entirely NextN layers has an empty
+		// trunk, so the master guard keeps its layers cached; the graniteswitch
+		// router layer repurposes n_layer_nextn for a layer the trunk attends; and
+		// the all-true-filter hybrids keep every layer,
+		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/granite-switch.cpp#L57-L67
+		// and https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3472-L3475.
+		// No MTP-context reservation: the draft cache exists only under speculative
+		// decoding and sizes its layer from the SWA arm,
+		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-kv-cache-iswa.cpp#L68-L81,
+		// so the estimator models the spec-off default and under-reserves for a
+		// speculative user.
+		nextNWithoutKV := a.NextNPredictLayers > 0 &&
+			a.BlockCount > uint64(a.NextNPredictLayers) &&
+			!slices.Contains([]string{
+				"graniteswitch",
+				"falcon-h1",
+				"inkling2",
+				"inkling2_loop",
+				"zaya1",
+			}, a.Architecture)
 
 		charge := func(device int, key, value, parameter uint64) {
 			e.Devices[device].KVCache.Key += GGUFBytesScalar(key)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/davecgh/go-spew/spew"
@@ -831,6 +832,140 @@ func TestGGUFFile_EstimateLLaMACppRun_NextNPredictLayersKVCache(t *testing.T) {
 	if before-after != wantDelta {
 		t.Errorf("KV cache delta for one NextN block: got %s, want %s",
 			GGUFBytesScalar(before-after), GGUFBytesScalar(uint64(wantDelta)))
+	}
+}
+
+func TestGGUFFile_EstimateLLaMACppRun_NextNContextCacheMatrix(t *testing.T) {
+	ctx := context.Background()
+
+	// The main context cache holds the trunk layers only: llama.cpp filters the
+	// NextN/MTP blocks out for every family declaring them, at the generic dense
+	// filter and at the explicit DSA, DSV4, GLM5-NEXT, and interleaved-hybrid
+	// branches, see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3586-L3594
+	// and its L3117-L3151 (GLM_DSA, DEEPSEEK32), L3196-L3215 (GLM5_NEXT),
+	// L3304-L3341 (DOTS3NOTE, HY_V4_FLASH), and L3356-L3381 (DEEPSEEK4/41).
+	// The graniteswitch router layer and the all-true-filter hybrids stay
+	// charged, see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/granite-switch.cpp#L57-L67
+	// and https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3472-L3475,
+	// and a file of NextN layers only has an empty trunk and excludes nothing.
+	// No MTP-context reservation joins the drop: the draft cache exists only
+	// under speculative decoding.
+	//
+	// Qwen3.6-27B is a 64-block interleaved hybrid at an interval of 4 with 4 KV
+	// heads of 256 key and 256 value size, and layer 63 is a full (self-)attention
+	// one; every row rewrites its parsed header into a family shape, so the
+	// matrix adds no new remote fetch.
+	f, err := ParseGGUFFileFromHuggingFace(
+		ctx,
+		"unsloth/Qwen3.6-27B-GGUF",
+		"Qwen3.6-27B-Q4_K_M.gguf",
+		SkipLargeMetadata())
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+
+	// snapshot holds the parsed metadata, so every row restarts from the original header.
+	snapshot := append(GGUFMetadataKVs(nil), f.Header.MetadataKV...)
+
+	// apply rewrites the header into a family shape: the architecture name with
+	// every key re-prefixed, the declared interval dropped for the families that
+	// declare no interleaving, and the NextN block count set.
+	apply := func(arch string, interval bool, nextn uint32) {
+		if arch == "" {
+			arch = "qwen35"
+		}
+		kvs := make(GGUFMetadataKVs, 0, len(f.Header.MetadataKV)+1)
+		for _, kv := range f.Header.MetadataKV {
+			switch {
+			case kv.Key == "general.architecture":
+				kv.Value = arch
+			case strings.HasPrefix(kv.Key, "qwen35."):
+				kv.Key = arch + kv.Key[len("qwen35"):]
+				if kv.Key == arch+".full_attention_interval" && !interval {
+					continue
+				}
+				if kv.Key == arch+".nextn_predict_layers" {
+					continue
+				}
+			}
+			kvs = append(kvs, kv)
+		}
+		if nextn > 0 {
+			kvs = append(kvs, GGUFMetadataKV{
+				Key:       arch + ".nextn_predict_layers",
+				ValueType: GGUFMetadataValueTypeUint32,
+				Value:     nextn,
+			})
+		}
+		f.Header.MetadataKV = kvs
+	}
+
+	cases := []struct {
+		name     string
+		arch     string
+		interval bool
+		nextn    uint32
+		drop     bool
+	}{
+		// The uniform rule: the main cache drops the trailing NextN layers.
+		{"dense nextn family (glm4moe, GLM-4.5 shape)", "glm4moe", false, 1, true},
+		// Already-excluded families, unchanged by the inversion.
+		{"interleaved hybrid (qwen35, Qwen3.5 style)", "", true, 1, true},
+		{"glm-dsa", "glm-dsa", false, 1, true},
+		{"deepseek32", "deepseek32", false, 1, true},
+		// The master branches the old exception list missed.
+		{"glm5-next", "glm5-next", false, 1, true},
+		{"dots3note", "dots3note", false, 1, true},
+		{"hy_v4_flash", "hy_v4_flash", false, 1, true},
+		{"deepseek4 (DSV4)", "deepseek4", false, 1, true},
+		{"deepseek2 (V3 shape)", "deepseek2", false, 1, true},
+		// The exceptions: their NextN layers stay charged.
+		{"graniteswitch (router layer)", "graniteswitch", false, 1, false},
+		{"falcon-h1 (all-true filter)", "falcon-h1", false, 1, false},
+		{"inkling2 (all-true filter)", "inkling2", false, 1, false},
+		{"zaya1 (all-true filter)", "zaya1", false, 1, false},
+		// The all-NextN edge: an empty trunk excludes nothing.
+		{"all-NextN file (empty trunk)", "", true, 64, false},
+	}
+
+	estimate := func() (uint64, uint64) {
+		e := f.EstimateLLaMACppRun(WithLLaMACppContextSize(32768))
+		return uint64(e.Devices[1].KVCache.Sum()), e.ContextSize
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f.Header.MetadataKV = append(GGUFMetadataKVs(nil), snapshot...)
+			apply(tc.arch, tc.interval, 0)
+			before, _ := estimate()
+
+			f.Header.MetadataKV = append(GGUFMetadataKVs(nil), snapshot...)
+			apply(tc.arch, tc.interval, tc.nextn)
+			after, n := estimate()
+			delta := before - after
+
+			if !tc.drop {
+				if delta != 0 {
+					t.Errorf("KV cache delta for %d NextN blocks: got %s, want 0",
+						tc.nextn, GGUFBytesScalar(delta))
+				}
+				return
+			}
+
+			// The dropped charge is exactly the last layer's KV term, computed
+			// from the declared shapes: 4 KV heads of 256 key and 256 value size
+			// over the padded context at the F16 cache types, and no reservation
+			// appears beside it.
+			a := f.Architecture()
+			kGQA := uint64(a.AttentionKeyLength) * uint64(a.AttentionHeadCountKV)
+			vGQA := uint64(a.AttentionValueLength) * uint64(a.AttentionHeadCountKV)
+			want := GGMLTypeF16.RowSizeOf([]uint64{kGQA * n}) + GGMLTypeF16.RowSizeOf([]uint64{vGQA * n})
+			if delta != want {
+				t.Errorf("KV cache delta for %d NextN blocks: got %s, want %s",
+					tc.nextn, GGUFBytesScalar(delta), GGUFBytesScalar(want))
+			}
+		})
 	}
 }
 
@@ -1744,17 +1879,32 @@ func TestGGUFFile_EstimateLLaMACppRun_BoundedHyperparameters(t *testing.T) {
 			t.Fatal(err)
 		}
 		a := f.Architecture()
-		for i := range f.Header.MetadataKV {
-			if f.Header.MetadataKV[i].Key == "deepseek32.nextn_predict_layers" {
-				f.Header.MetadataKV[i].Value = uint32(a.BlockCount + 1)
+		// The parse-time guard refuses a NextN count beyond the block count, so
+		// only a post-parse mutation reaches one. The empty-trunk guard then keeps
+		// every layer cached,
+		// see https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-model.cpp#L3586-L3594.
+		kvCache := func(nextn uint32) []uint64 {
+			for i := range f.Header.MetadataKV {
+				if f.Header.MetadataKV[i].Key == "deepseek32.nextn_predict_layers" {
+					f.Header.MetadataKV[i].Value = nextn
+				}
 			}
+			e := f.EstimateLLaMACppRun(WithLLaMACppContextSize(4096))
+			ks := make([]uint64, len(e.Devices))
+			for i := range e.Devices {
+				ks[i] = uint64(e.Devices[i].KVCache.Sum())
+			}
+			return ks
 		}
-		// Every block is a NextN block, and llama.cpp keeps none of them in the
-		// cache, so no KV cache remains to charge.
-		e := f.EstimateLLaMACppRun(WithLLaMACppContextSize(4096))
-		for i := range e.Devices {
-			if kv := e.Devices[i].KVCache.Sum(); kv != 0 {
-				t.Errorf("device %d charges %s of KV cache for a model with no cached block", i, kv)
+		// Dropping the NextN count caches every block; pushing it beyond the block
+		// count saturates the file into all-NextN, an empty trunk, which stays
+		// charged at the same bounded cache instead of wrapping away.
+		want := kvCache(0)
+		got := kvCache(uint32(a.BlockCount) + 1)
+		for i := range got {
+			if got[i] != want[i] {
+				t.Errorf("device %d charges %s of KV cache beyond the block count, want the full cache %s",
+					i, GGUFBytesScalar(got[i]), GGUFBytesScalar(want[i]))
 			}
 		}
 	})
