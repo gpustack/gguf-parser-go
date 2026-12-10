@@ -850,7 +850,7 @@ $ gguf-parser --hf-repo TheBloke/LLaMA-7b-GGUF --hf-file llama-7b.Q4_0.gguf --es
 > - https://en.wikipedia.org/wiki/Apple_M4#Variants
 
 You can further verify the above results in [Performance of llama.cpp on Apple Silicon M-series
-](https://github.com/ggerganov/llama.cpp/discussions/4167#user-content-fn-1-e9a4caf2848534167e450e18fc4ede7f).
+](https://github.com/ggml-org/llama.cpp/discussions/4167#user-content-fn-1-e9a4caf2848534167e450e18fc4ede7f).
 
 ##### Run LLaMA3.1-405B-Instruct with Apple Mac Studio devices combined with Thunderbolt
 

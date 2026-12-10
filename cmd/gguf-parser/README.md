@@ -2,7 +2,7 @@
 
 Review/Check [GGUF](https://github.com/ggerganov/ggml/blob/master/docs/gguf.md) files,
 estimate the memory usage
-for [llama.cpp](https://github.com/ggerganov/llama.cpp), [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)
+for [llama.cpp](https://github.com/ggml-org/llama.cpp), [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)
 and [llama-box](https://github.com/gpustack/llama-box).
 
 See [GGUF Parser detail introduction](https://github.com/gpustack/gguf-parser-go) for more information.
