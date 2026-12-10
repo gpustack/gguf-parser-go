@@ -979,8 +979,8 @@ func TestGGUFFile_EstimateLLaMACppRun_NextNContextCacheMatrix(t *testing.T) {
 			// over the padded context at the F16 cache types, and no reservation
 			// appears beside it.
 			a := f.Architecture()
-			kGQA := uint64(a.AttentionKeyLength) * uint64(a.AttentionHeadCountKV)
-			vGQA := uint64(a.AttentionValueLength) * uint64(a.AttentionHeadCountKV)
+			kGQA := uint64(a.AttentionKeyLength) * a.AttentionHeadCountKV
+			vGQA := uint64(a.AttentionValueLength) * a.AttentionHeadCountKV
 			want := GGMLTypeF16.RowSizeOf([]uint64{kGQA * n}) + GGMLTypeF16.RowSizeOf([]uint64{vGQA * n})
 			if delta != want {
 				t.Errorf("KV cache delta for %d NextN blocks: got %s, want %s",
