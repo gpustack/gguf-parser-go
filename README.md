@@ -65,8 +65,11 @@ download it.
   `DISTRIBUTABLE` indicates whether the model supports RPC offload.
 - Server embedders: when a less-privileged caller can influence the remote URL, repository, file
   or Ollama model string, pass `UseHTTPClient` with a client that restricts redirects and
-  private addresses, or set `RejectPrivateIPs()`. Both are enforced on the initial request,
-  every redirect hop, and the Ollama manifest and blob requests. TLS verification is skipped
+  private addresses, or set `RejectPrivateIPs()`. The two options are mutually exclusive:
+  `RejectPrivateIPs` applies only to the client the parser builds and is ignored when
+  `UseHTTPClient` is set, so a caller passing its own client configures the address and redirect
+  checks on that client. Whichever policy is in effect covers the initial request, every
+  redirect hop, and the Ollama manifest and blob requests. TLS verification is skipped
   only by the explicit `SkipTLSVerification` option.
 
 See [GGUF file compatibility](cmd/gguf-parser/README.md#gguf-file-compatibility) for parser limits

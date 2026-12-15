@@ -42,7 +42,10 @@ func ParseGGUFFileFromModelScope(ctx context.Context, repo, file string, opts ..
 
 // validateRepositoryAndFile refuses repository and file names that can alter
 // the outbound request: path traversal, query, fragment or authority
-// separators, leading slashes and control characters.
+// separators, leading slashes and control characters. Values are checked
+// after percent-decoding, so encoded equivalents of the rejected characters
+// and sequences cannot pass; a value that is not percent-encoded at all is
+// checked as given.
 func validateRepositoryAndFile(repo, file string) error {
 	for _, v := range []struct {
 		kind, value string
@@ -50,17 +53,24 @@ func validateRepositoryAndFile(repo, file string) error {
 		{"repository", repo},
 		{"file", file},
 	} {
+		d := v.value
+		if decoded, err := url.PathUnescape(v.value); err == nil {
+			d = decoded
+		}
 		switch {
-		case v.value == "":
+		case d == "":
 			return fmt.Errorf("invalid %s: empty", v.kind)
-		case strings.HasPrefix(v.value, "/"):
+		case strings.HasPrefix(d, "/"):
 			return fmt.Errorf("invalid %s %q: leading slash", v.kind, v.value)
-		case strings.Contains(v.value, ".."):
-			return fmt.Errorf("invalid %s %q: path traversal", v.kind, v.value)
-		case strings.ContainsAny(v.value, "?#@"):
+		case strings.ContainsAny(d, "?#@"):
 			return fmt.Errorf("invalid %s %q: query, fragment or authority separator", v.kind, v.value)
-		case strings.ContainsFunc(v.value, func(r rune) bool { return r < 0x20 || r == 0x7f }):
+		case strings.ContainsFunc(d, func(r rune) bool { return r < 0x20 || r == 0x7f }):
 			return fmt.Errorf("invalid %s %q: control character", v.kind, v.value)
+		}
+		for _, seg := range strings.Split(d, "/") {
+			if seg == "." || seg == ".." {
+				return fmt.Errorf("invalid %s %q: path traversal", v.kind, v.value)
+			}
 		}
 	}
 	return nil

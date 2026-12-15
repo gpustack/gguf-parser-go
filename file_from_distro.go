@@ -94,6 +94,13 @@ func ParseGGUFFileFromOllamaModel(ctx context.Context, model *OllamaModel, opts 
 
 	var ml OllamaModelLayer
 	{
+		// The given client governs every network operation, so it also
+		// takes over the manifest request, which a pre-set
+		// OllamaModel.Client would otherwise keep.
+		if o.HTTPClient != nil {
+			model.Client = cli
+		}
+
 		err := model.Complete(ctx, cli)
 		if err != nil {
 			return nil, fmt.Errorf("complete ollama model: %w", err)

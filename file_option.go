@@ -203,8 +203,11 @@ func UseCache() GGUFReadOption {
 // When set, the client is used verbatim: the parser's own transport options
 // (UseProxy, UseBearerAuth, UseHeaders, SkipTLSVerification and the remote
 // read timeouts) do not apply, and the client's own redirect and dial policies
-// govern every request. It is intended for server applications that need to
-// restrict outbound requests, for example against server-side request forgery.
+// govern every request. The parser's retry behavior — including the Ollama
+// registry authorize-retry — also stops applying, so an application that
+// needs it configures retries and authentication on the client it passes. It
+// is intended for server applications that need to restrict outbound
+// requests, for example against server-side request forgery.
 func UseHTTPClient(cli *http.Client) GGUFReadOption {
 	return func(o *_GGUFReadOptions) {
 		o.HTTPClient = cli
@@ -216,7 +219,9 @@ func UseHTTPClient(cli *http.Client) GGUFReadOption {
 // every redirect hop, including hostnames that resolve to such addresses.
 //
 // It applies to the client the parser constructs; when UseHTTPClient is set,
-// the given client's own policy applies and this option has no effect.
+// the given client's own policy applies and this option has no effect. A
+// caller-supplied OllamaModel.Client also keeps precedence for the Ollama
+// manifest request unless UseHTTPClient overrides it.
 //
 // Requests routed through an HTTP proxy dial the proxy address instead of the
 // destination; they are not checked.

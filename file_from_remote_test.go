@@ -54,6 +54,13 @@ func (c countingTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	return c.rt.RoundTrip(req)
 }
 
+// failingTransport fails every request.
+type failingTransport struct{}
+
+func (failingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return nil, errors.New("failing transport")
+}
+
 // serveOllamaRegistry serves a minimal Ollama registry whose model layer
 // resolves to the given GGUF bytes.
 func serveOllamaRegistry(t *testing.T, data []byte) *httptest.Server {
@@ -210,6 +217,15 @@ func TestParseGGUFFileFromHuggingFaceSegments(t *testing.T) {
 		assert.Equal(t, "hf", gf.Metadata().Description)
 	})
 
+	// Adjacent dots inside a name are not traversal; only whole "." and
+	// ".." segments are.
+	t.Run("name with adjacent dots", func(t *testing.T) {
+		gf, err := ParseGGUFFileFromHuggingFace(ctx, "org/model..v2", "model..q4.gguf", SkipCache())
+
+		require.NoError(t, err)
+		assert.Equal(t, "hf", gf.Metadata().Description)
+	})
+
 	for _, c := range []struct {
 		name, repo, file string
 	}{
@@ -227,6 +243,10 @@ func TestParseGGUFFileFromHuggingFaceSegments(t *testing.T) {
 		{"control character in file", "org/model", "c\x7f.gguf"},
 		{"empty repository", "", "c.gguf"},
 		{"empty file", "org/model", ""},
+		{"percent-encoded traversal in repository", "%2e%2e", "f.gguf"},
+		{"percent-encoded traversal in file", "org/model", "%2e%2e/%2e%2e/private.gguf"},
+		{"percent-encoded leading slash in file", "org/model", "%2ff.gguf"},
+		{"percent-encoded separator in file", "org/model", "f%3fx.gguf"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			_, err := ParseGGUFFileFromHuggingFace(ctx, c.repo, c.file, SkipCache())
@@ -249,6 +269,10 @@ func TestParseGGUFFileFromOllamaUseHTTPClient(t *testing.T) {
 	t.Cleanup(srv.Close)
 	om := ParseOllamaModel(srv.URL + "/library/fakemodel:latest")
 	require.NotNil(t, om)
+
+	// A pre-set model client must not keep the given client off the
+	// manifest request.
+	om.Client = &http.Client{Transport: failingTransport{}}
 
 	var count int32
 	cli := &http.Client{Transport: countingTransport{rt: http.DefaultTransport, count: &count}}
