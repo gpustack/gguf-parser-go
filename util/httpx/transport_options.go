@@ -2,9 +2,11 @@ package httpx
 
 import (
 	"crypto/tls"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
+	"syscall"
 	"time"
 )
 
@@ -180,6 +182,45 @@ func (o *TransportOption) WithDialer(dialer *net.Dialer) *TransportOption {
 	o.dialer = dialer
 	o.transport.DialContext = DNSCacheDialContext(o.dialer)
 	return o
+}
+
+// RejectPrivateAddresses refuses to dial private, loopback, link-local and
+// unspecified addresses, including their IPv4-mapped IPv6 forms, for every
+// connection the transport attempts. It covers the initial request and every
+// redirect hop of the clients using the transport, including hostnames that
+// resolve to such addresses, because it runs on the resolved address at dial
+// time.
+//
+// Requests routed through an HTTP proxy dial the proxy address instead of the
+// destination; they are not checked.
+func (o *TransportOption) RejectPrivateAddresses() *TransportOption {
+	if o == nil || o.dialer == nil {
+		return o
+	}
+	o.dialer.Control = rejectPrivateAddressesControl
+	return o
+}
+
+// rejectPrivateAddressesControl is the net.Dialer.Control that refuses to
+// connect to private addresses; see RejectPrivateAddresses.
+func rejectPrivateAddressesControl(_, address string, _ syscall.RawConn) error {
+	host := address
+	if hp, _, err := net.SplitHostPort(address); err == nil {
+		host = hp
+	}
+	if ip := net.ParseIP(host); ip != nil && isPrivateAddress(ip) {
+		return fmt.Errorf("httpx: refuse to dial private address %s", address)
+	}
+	return nil
+}
+
+// isPrivateAddress reports whether the IP is a loopback, private, link-local
+// or unspecified address.
+func isPrivateAddress(ip net.IP) bool {
+	return ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsUnspecified()
 }
 
 // Customize sets the transport.

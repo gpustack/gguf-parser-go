@@ -154,6 +154,8 @@ func DefaultRetry(resp *http.Response, respErr error) bool {
 			return false
 		case strings.Contains(errMsg, `failed to verify certificate`):
 			return false
+		case strings.Contains(errMsg, `refuse to dial private address`):
+			return false
 		}
 
 		// Retry if receiving connection closed.

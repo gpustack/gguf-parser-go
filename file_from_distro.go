@@ -57,35 +57,40 @@ func ParseGGUFFileFromOllamaModel(ctx context.Context, model *OllamaModel, opts 
 	ctx, cancel := o.remoteReadContext(ctx)
 	defer cancel()
 
-	var cli *http.Client
-	cli = httpx.Client(
-		httpx.ClientOptions().
-			WithUserAgent(OllamaUserAgent()).
-			If(o.Debug, func(x *httpx.ClientOption) *httpx.ClientOption {
-				return x.WithDebug()
-			}).
-			WithTimeout(0).
-			WithRetryBackoff(1*time.Second, 5*time.Second, 10).
-			WithRetryIf(func(resp *http.Response, err error) bool {
-				return httpx.DefaultRetry(resp, err) || OllamaRegistryAuthorizeRetry(resp, cli)
-			}).
-			WithTransport(
-				httpx.TransportOptions().
-					WithoutKeepalive().
-					TimeoutForDial(10*time.Second).
-					TimeoutForTLSHandshake(5*time.Second).
-					If(o.SkipProxy, func(x *httpx.TransportOption) *httpx.TransportOption {
-						return x.WithoutProxy()
-					}).
-					If(o.ProxyURL != nil, func(x *httpx.TransportOption) *httpx.TransportOption {
-						return x.WithProxy(http.ProxyURL(o.ProxyURL))
-					}).
-					If(o.SkipTLSVerification, func(x *httpx.TransportOption) *httpx.TransportOption {
-						return x.WithoutInsecureVerify()
-					}).
-					If(o.SkipDNSCache, func(x *httpx.TransportOption) *httpx.TransportOption {
-						return x.WithoutDNSCache()
-					})))
+	cli := o.HTTPClient
+	if cli == nil {
+		cli = httpx.Client(
+			httpx.ClientOptions().
+				WithUserAgent(OllamaUserAgent()).
+				If(o.Debug, func(x *httpx.ClientOption) *httpx.ClientOption {
+					return x.WithDebug()
+				}).
+				WithTimeout(0).
+				WithRetryBackoff(1*time.Second, 5*time.Second, 10).
+				WithRetryIf(func(resp *http.Response, err error) bool {
+					return httpx.DefaultRetry(resp, err) || OllamaRegistryAuthorizeRetry(resp, cli)
+				}).
+				WithTransport(
+					httpx.TransportOptions().
+						WithoutKeepalive().
+						TimeoutForDial(10*time.Second).
+						TimeoutForTLSHandshake(5*time.Second).
+						If(o.SkipProxy, func(x *httpx.TransportOption) *httpx.TransportOption {
+							return x.WithoutProxy()
+						}).
+						If(o.ProxyURL != nil, func(x *httpx.TransportOption) *httpx.TransportOption {
+							return x.WithProxy(http.ProxyURL(o.ProxyURL))
+						}).
+						If(o.SkipTLSVerification, func(x *httpx.TransportOption) *httpx.TransportOption {
+							return x.WithoutInsecureVerify()
+						}).
+						If(o.RejectPrivateIPs, func(x *httpx.TransportOption) *httpx.TransportOption {
+							return x.RejectPrivateAddresses()
+						}).
+						If(o.SkipDNSCache, func(x *httpx.TransportOption) *httpx.TransportOption {
+							return x.WithoutDNSCache()
+						})))
+	}
 
 	var ml OllamaModelLayer
 	{

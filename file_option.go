@@ -2,6 +2,7 @@ package gguf_parser
 
 import (
 	"context"
+	"net/http"
 	"net/url"
 	"path/filepath"
 	"runtime"
@@ -42,6 +43,16 @@ type (
 		SkipRangeDownloadDetection bool
 		CachePath                  string
 		CacheExpiration            time.Duration
+
+		// HTTPClient overrides the client the parser constructs for remote reads.
+		// When set, it is used verbatim for every network operation, and the
+		// parser's own transport options do not apply.
+		HTTPClient *http.Client
+
+		// RejectPrivateIPs refuses private, loopback, link-local and unspecified
+		// addresses on the client the parser constructs; it has no effect when
+		// HTTPClient is set.
+		RejectPrivateIPs bool
 	}
 
 	// GGUFReadOption is the option for reading the file.
@@ -183,6 +194,35 @@ func UseCache() GGUFReadOption {
 	return func(o *_GGUFReadOptions) {
 		o.CachePath = DefaultCachePath()
 		o.CacheExpiration = 24 * time.Hour
+	}
+}
+
+// UseHTTPClient uses the given client for all network operations of the remote
+// reads, including redirect hops, Ollama manifest and blob requests.
+//
+// When set, the client is used verbatim: the parser's own transport options
+// (UseProxy, UseBearerAuth, UseHeaders, SkipTLSVerification and the remote
+// read timeouts) do not apply, and the client's own redirect and dial policies
+// govern every request. It is intended for server applications that need to
+// restrict outbound requests, for example against server-side request forgery.
+func UseHTTPClient(cli *http.Client) GGUFReadOption {
+	return func(o *_GGUFReadOptions) {
+		o.HTTPClient = cli
+	}
+}
+
+// RejectPrivateIPs refuses connections to private, loopback, link-local and
+// unspecified addresses for the remote reads, covering the initial request and
+// every redirect hop, including hostnames that resolve to such addresses.
+//
+// It applies to the client the parser constructs; when UseHTTPClient is set,
+// the given client's own policy applies and this option has no effect.
+//
+// Requests routed through an HTTP proxy dial the proxy address instead of the
+// destination; they are not checked.
+func RejectPrivateIPs() GGUFReadOption {
+	return func(o *_GGUFReadOptions) {
+		o.RejectPrivateIPs = true
 	}
 }
 
