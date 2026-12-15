@@ -1,10 +1,15 @@
 package httpx
 
 import (
+	"context"
 	"crypto/tls"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
+	"syscall"
 	"time"
 )
 
@@ -180,6 +185,79 @@ func (o *TransportOption) WithDialer(dialer *net.Dialer) *TransportOption {
 	o.dialer = dialer
 	o.transport.DialContext = DNSCacheDialContext(o.dialer)
 	return o
+}
+
+// ErrPrivateAddress is returned when a transport or dialer refuses to
+// connect to a private address; see TransportOption.RejectPrivateAddresses.
+var ErrPrivateAddress = errors.New("httpx: refuse to dial private address")
+
+// RejectPrivateAddresses refuses to dial private, loopback, link-local and
+// unspecified addresses, including their IPv4-mapped IPv6 forms, for every
+// connection the transport attempts. It covers the initial request and every
+// redirect hop of the clients using the transport, including hostnames that
+// resolve to such addresses, because it runs on the resolved address at dial
+// time. Zone identifiers on IPv6 addresses are ignored, so scoped addresses
+// are classified by the address alone.
+//
+// It requires the transport's own dialer: after Customize replaces the dialer,
+// or when no dialer exists, this option is a no-op. An existing Control or
+// ControlContext hook on the dialer is composed with, not replaced.
+//
+// Requests routed through an HTTP proxy dial the proxy address instead of the
+// destination; they are not checked.
+func (o *TransportOption) RejectPrivateAddresses() *TransportOption {
+	if o == nil || o.dialer == nil {
+		return o
+	}
+	if prev := o.dialer.ControlContext; prev != nil {
+		// ControlContext takes precedence over Control, so the guard
+		// must run there and keep the existing hook.
+		o.dialer.ControlContext = func(ctx context.Context, network, address string, c syscall.RawConn) error {
+			if err := rejectPrivateAddressesControl(network, address, c); err != nil {
+				return err
+			}
+			return prev(ctx, network, address, c)
+		}
+		return o
+	}
+	if prev := o.dialer.Control; prev != nil {
+		o.dialer.Control = func(network, address string, c syscall.RawConn) error {
+			if err := rejectPrivateAddressesControl(network, address, c); err != nil {
+				return err
+			}
+			return prev(network, address, c)
+		}
+		return o
+	}
+	o.dialer.Control = rejectPrivateAddressesControl
+	return o
+}
+
+// rejectPrivateAddressesControl is the net.Dialer.Control that refuses to
+// connect to private addresses; see RejectPrivateAddresses.
+func rejectPrivateAddressesControl(_, address string, _ syscall.RawConn) error {
+	host := address
+	if hp, _, err := net.SplitHostPort(address); err == nil {
+		host = hp
+	}
+	// Drop a zone identifier, which net.ParseIP does not accept, so a
+	// scoped IPv6 address is classified by the address alone.
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	if ip := net.ParseIP(host); ip != nil && isPrivateAddress(ip) {
+		return fmt.Errorf("%w: %s", ErrPrivateAddress, address)
+	}
+	return nil
+}
+
+// isPrivateAddress reports whether the IP is a loopback, private, link-local
+// or unspecified address.
+func isPrivateAddress(ip net.IP) bool {
+	return ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsUnspecified()
 }
 
 // Customize sets the transport.

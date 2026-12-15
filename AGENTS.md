@@ -62,6 +62,9 @@ Hard invariants:
 - Parsing must never panic on malformed input; return an error. Every declared length, count, or
   offset in a GGUF file is untrusted — validate it against the remaining file size before
   allocating, seeking, or slicing.
+- Outbound URLs built from caller-supplied repo, file or model strings are untrusted: validate the
+  segments before interpolation, never infer TLS verification policy from a URL prefix, and keep
+  remote reads injectable via `UseHTTPClient` so server embedders can enforce their own policy.
 - Estimates must stay aligned with llama.cpp's allocation behavior. Cite an upstream reference or
   add test coverage for an estimation change.
 - Commit messages follow Conventional Commits (`type: subject`).

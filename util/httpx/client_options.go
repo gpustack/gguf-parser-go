@@ -1,6 +1,7 @@
 package httpx
 
 import (
+	"errors"
 	"math"
 	"net/http"
 	"strconv"
@@ -153,6 +154,8 @@ func DefaultRetry(resp *http.Response, respErr error) bool {
 		case strings.Contains(errMsg, `invalid header`):
 			return false
 		case strings.Contains(errMsg, `failed to verify certificate`):
+			return false
+		case errors.Is(respErr, ErrPrivateAddress):
 			return false
 		}
 
