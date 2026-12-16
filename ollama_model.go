@@ -105,8 +105,12 @@ func ParseOllamaModel(model string, opts ...OllamaModelOption) *OllamaModel {
 	// Drop digest.
 	m, _, _ = stringx.CutFromRight(m, "@")
 
-	// Get tag.
-	m, s, ok := stringx.CutFromRight(m, ":")
+	// Get tag, a colon before the last slash belongs to the registry port.
+	var s string
+	var ok bool
+	if i := strings.LastIndex(m, ":"); i > strings.LastIndex(m, "/") {
+		m, s, ok = m[:i], m[i+1:], true
+	}
 	if ok && s != "" {
 		om.Tag = s
 	}

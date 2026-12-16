@@ -71,6 +71,56 @@ func TestParseOllamaModel(t *testing.T) {
 				Tag:        "latest",
 			},
 		},
+		{
+			given: "localhost:11434/library/gemma2",
+			expected: &OllamaModel{
+				Schema:     OllamaDefaultScheme,
+				Registry:   "localhost:11434",
+				Namespace:  "library",
+				Repository: "gemma2",
+				Tag:        OllamaDefaultTag,
+			},
+		},
+		{
+			given: "http://localhost:11434/library/gemma2",
+			expected: &OllamaModel{
+				Schema:     "http",
+				Registry:   "localhost:11434",
+				Namespace:  "library",
+				Repository: "gemma2",
+				Tag:        OllamaDefaultTag,
+			},
+		},
+		{
+			given: "localhost:11434/library/gemma2:2b",
+			expected: &OllamaModel{
+				Schema:     OllamaDefaultScheme,
+				Registry:   "localhost:11434",
+				Namespace:  "library",
+				Repository: "gemma2",
+				Tag:        "2b",
+			},
+		},
+		{
+			given: "localhost:11434/library/gemma2@sha256:1234567890abcdef",
+			expected: &OllamaModel{
+				Schema:     OllamaDefaultScheme,
+				Registry:   "localhost:11434",
+				Namespace:  "library",
+				Repository: "gemma2",
+				Tag:        OllamaDefaultTag,
+			},
+		},
+		{
+			given: "[::1]:11434/library/gemma2",
+			expected: &OllamaModel{
+				Schema:     OllamaDefaultScheme,
+				Registry:   "[::1]:11434",
+				Namespace:  "library",
+				Repository: "gemma2",
+				Tag:        OllamaDefaultTag,
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.given, func(t *testing.T) {
