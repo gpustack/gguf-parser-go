@@ -2,11 +2,13 @@ package gguf_parser
 
 import (
 	"context"
+	"math"
 	"os"
 	"slices"
 	"testing"
 
 	"github.com/davecgh/go-spew/spew"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestGGUFFile_Architecture(t *testing.T) {
@@ -167,6 +169,54 @@ func TestGGUFArchitecture_memoryKindOfLayer(t *testing.T) {
 					t.Errorf("layer %d: recurrent: got %v, want %v", i, recurrent, tc.recurrent[i])
 				}
 			}
+		})
+	}
+}
+
+// TestGGUFArchitecture_SSMStateSaturation verifies the mamba2 group state and
+// convolution state sizing clamp to MaxUint64 instead of wrapping when the
+// uint32 SSM fields sit near their ceiling. Each factor widens to uint64 and
+// combines with saturating arithmetic, so an overflowing product clamps.
+func TestGGUFArchitecture_SSMStateSaturation(t *testing.T) {
+	// nTokens only scales the row count; the saturated row width dominates.
+	const nTokens = 8
+
+	cases := []struct {
+		name string
+		arch GGUFArchitecture
+	}{
+		{
+			// groupCount * stateSize reaches 2^64 - 2^33 + 1, so the doubling
+			// that forms the group state overflows uint64 and clamps.
+			name: "max group state",
+			arch: GGUFArchitecture{
+				Architecture:         "mamba2",
+				SSMInnerSize:         1024,
+				SSMGroupCount:        math.MaxUint32,
+				SSMStateSize:         math.MaxUint32,
+				SSMConvolutionKernel: 3,
+			},
+		},
+		{
+			// groupCount * stateSize reaches 2^62, so the group state is 2^63
+			// and the kernel-1 factor overflows the convolution state product.
+			name: "max convolution state",
+			arch: GGUFArchitecture{
+				Architecture:         "mamba2",
+				SSMInnerSize:         1 << 31,
+				SSMGroupCount:        1 << 31,
+				SSMStateSize:         1 << 31,
+				SSMConvolutionKernel: 3,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			zx, conv := tc.arch.ssmProjectionRows(nTokens)
+			assert.Equal(t, uint64(math.MaxUint64), zx, "zx projection rows")
+			assert.Equal(t, uint64(math.MaxUint64), conv, "conv projection rows")
+			assert.Equal(t, uint64(math.MaxUint64), tc.arch.ssmConvolutionStateSize(), "convolution state")
 		})
 	}
 }

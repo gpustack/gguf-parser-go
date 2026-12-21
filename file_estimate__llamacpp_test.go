@@ -2,14 +2,18 @@ package gguf_parser
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/davecgh/go-spew/spew"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestGGUFFile_EstimateLLaMACppRun(t *testing.T) {
@@ -2228,4 +2232,470 @@ func TestGGUFFile_EstimateLLaMACppRun_ProjectorGGMLContext(t *testing.T) {
 		t.Errorf("projector computation footprint: got %s, want %s",
 			GGUFBytesScalar(got), GGUFBytesScalar(want))
 	}
+}
+
+// writeGGUFWithTensor writes a GGUF v3 file with the given metadata and one
+// tensor, then returns its path. The tensor data is zero-filled.
+func writeGGUFWithTensor(t *testing.T, kvs []GGUFMetadataKV, tensorName string, dims []uint64, tensorType GGMLType) string {
+	t.Helper()
+	bo := binary.LittleEndian
+	var b []byte
+	u32 := func(v uint32) { x := make([]byte, 4); bo.PutUint32(x, v); b = append(b, x...) }
+	u64 := func(v uint64) { x := make([]byte, 8); bo.PutUint64(x, v); b = append(b, x...) }
+	str := func(s string) { u64(uint64(len(s))); b = append(b, s...) }
+
+	u32(0x46554747) // magic "GGUF"
+	u32(3)          // version 3
+	u64(1)          // tensorCount
+	u64(uint64(len(kvs)))
+	for _, kv := range kvs {
+		str(kv.Key)
+		u32(uint32(kv.ValueType))
+		switch v := kv.Value.(type) {
+		case string:
+			str(v)
+		case bool:
+			if v {
+				b = append(b, 1)
+			} else {
+				b = append(b, 0)
+			}
+		case uint32:
+			u32(v)
+		case uint64:
+			u64(v)
+		default:
+			t.Fatalf("unsupported KV value type %T", kv.Value)
+		}
+	}
+	// Tensor info.
+	str(tensorName)
+	u32(uint32(len(dims)))
+	for _, d := range dims {
+		u64(d)
+	}
+	u32(uint32(tensorType))
+	u64(0) // offset
+
+	// Pad to the 32-byte alignment general.alignment defaults to.
+	for len(b)%32 != 0 {
+		b = append(b, 0)
+	}
+	// Tensor data, zero-filled.
+	elements := uint64(1)
+	for _, d := range dims {
+		elements *= d
+	}
+	tt, _ := tensorType.Trait()
+	b = append(b, make([]byte, elements*tt.TypeSize)...)
+
+	path := filepath.Join(t.TempDir(), "tensor.gguf")
+	require.NoError(t, os.WriteFile(path, b, 0o644))
+	return path
+}
+
+// TestGGUFFile_EstimateLLaMACppRun_TensorComputeSaturation covers E-F1 across
+// the per-layer compute paths (non-flash, flash, host-boundary flash, measured
+// families, recurrent mamba2, and vision projectors). Oversized metadata must
+// saturate device compute instead of wrapping back to small numbers.
+func TestGGUFFile_EstimateLLaMACppRun_TensorComputeSaturation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		kvs       []GGUFMetadataKV
+		tensor    string
+		dims      []uint64
+		opts      []GGUFRunEstimateOption
+		wantInput bool
+	}{
+		{
+			name: "non-flash attn_q",
+			kvs: []GGUFMetadataKV{
+				{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "llama"},
+				{Key: "llama.embedding_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(4096)},
+				{Key: "llama.context_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(4096)},
+				{Key: "llama.block_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1)},
+				{Key: "llama.attention.head_count", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(1 << 62)},
+				{Key: "llama.attention.head_count_kv", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(8)},
+				{Key: "llama.attention.key_length", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(128)},
+				{Key: "llama.attention.value_length", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(128)},
+				{Key: "llama.attention.causal", ValueType: GGUFMetadataValueTypeBool, Value: true},
+			},
+			tensor: "blk.0.attn_q.weight",
+			dims:   []uint64{16, 16},
+		},
+		{
+			name: "non-flash attn_qkv",
+			kvs: []GGUFMetadataKV{
+				{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "llama"},
+				{Key: "llama.embedding_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(1 << 63)},
+				{Key: "llama.context_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(4096)},
+				{Key: "llama.block_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1)},
+				{Key: "llama.attention.head_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(8)},
+				{Key: "llama.attention.head_count_kv", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(8)},
+				{Key: "llama.attention.key_length", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(128)},
+				{Key: "llama.attention.value_length", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(128)},
+				{Key: "llama.attention.causal", ValueType: GGUFMetadataValueTypeBool, Value: true},
+			},
+			tensor: "blk.0.attn_qkv.weight",
+			dims:   []uint64{16, 16},
+		},
+		{
+			name: "flash attention head_count overflow",
+			kvs: []GGUFMetadataKV{
+				{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "llama"},
+				{Key: "llama.embedding_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(4096)},
+				{Key: "llama.context_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(4096)},
+				{Key: "llama.block_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1)},
+				{Key: "llama.attention.head_count", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(1 << 62)},
+				{Key: "llama.attention.head_count_kv", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(8)},
+				{Key: "llama.attention.key_length", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(128)},
+				{Key: "llama.attention.value_length", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(128)},
+				{Key: "llama.attention.causal", ValueType: GGUFMetadataValueTypeBool, Value: true},
+			},
+			tensor: "blk.0.attn_q.weight",
+			dims:   []uint64{16, 16},
+			opts:   []GGUFRunEstimateOption{WithFlashAttention()},
+		},
+		{
+			name: "flash boundary stagedKV saturation",
+			kvs: []GGUFMetadataKV{
+				{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "llama"},
+				{Key: "llama.embedding_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(4096)},
+				{Key: "llama.context_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(4096)},
+				{Key: "llama.block_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1)},
+				{Key: "llama.attention.head_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(8)},
+				{Key: "llama.attention.head_count_kv", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(1 << 34)},
+				{Key: "llama.attention.key_length", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1)},
+				{Key: "llama.attention.value_length", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1 << 31)},
+				{Key: "llama.attention.causal", ValueType: GGUFMetadataValueTypeBool, Value: true},
+			},
+			tensor: "blk.0.attn_q.weight",
+			dims:   []uint64{16, 16},
+			opts:   []GGUFRunEstimateOption{WithFlashAttention(), WithLLaMACppOffloadLayers(1)},
+		},
+		{
+			name: "flash measured family plamo2 ssm saturation",
+			kvs: []GGUFMetadataKV{
+				{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "plamo2"},
+				{Key: "plamo2.embedding_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(4096)},
+				{Key: "plamo2.context_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(4096)},
+				{Key: "plamo2.block_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1)},
+				{Key: "plamo2.feed_forward_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(1 << 60)},
+				{Key: "plamo2.attention.head_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(8)},
+				{Key: "plamo2.attention.head_count_kv", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(8)},
+				{Key: "plamo2.ssm.inner_size", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(128)},
+				{Key: "plamo2.attention.causal", ValueType: GGUFMetadataValueTypeBool, Value: true},
+			},
+			tensor: "blk.0.attn_q.weight",
+			dims:   []uint64{16, 16},
+			opts:   []GGUFRunEstimateOption{WithFlashAttention()},
+		},
+		{
+			name: "mamba2 recurrent compute saturation",
+			kvs: []GGUFMetadataKV{
+				{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "mamba2"},
+				{Key: "mamba2.embedding_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(4096)},
+				{Key: "mamba2.context_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(4096)},
+				{Key: "mamba2.block_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1)},
+				{Key: "mamba2.attention.head_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1)},
+				{Key: "mamba2.attention.causal", ValueType: GGUFMetadataValueTypeBool, Value: true},
+				{Key: "mamba2.ssm.group_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(math.MaxUint32)},
+				{Key: "mamba2.ssm.state_size", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(math.MaxUint32)},
+				{Key: "mamba2.ssm.inner_size", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(12288)},
+				{Key: "mamba2.ssm.conv_kernel", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(4)},
+			},
+			tensor: "blk.0.ssm_out.weight",
+			dims:   []uint64{16, 16},
+		},
+		{
+			name: "projector vision embedding overflow",
+			kvs: []GGUFMetadataKV{
+				{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "clip"},
+				{Key: "clip.has_vision_encoder", ValueType: GGUFMetadataValueTypeBool, Value: true},
+				{Key: "clip.projector_type", ValueType: GGUFMetadataValueTypeString, Value: "mlp"},
+				{Key: "clip.vision.image_size", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(448)},
+				{Key: "clip.vision.patch_size", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(14)},
+				{Key: "clip.vision.embedding_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(1 << 63)},
+			},
+			wantInput: true,
+		},
+		{
+			name: "projector lfm3vl spatial_merge_size wrap",
+			kvs: []GGUFMetadataKV{
+				{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "clip"},
+				{Key: "clip.has_vision_encoder", ValueType: GGUFMetadataValueTypeBool, Value: true},
+				{Key: "clip.projector_type", ValueType: GGUFMetadataValueTypeString, Value: "lfm3vl"},
+				{Key: "clip.vision.image_size", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(448)},
+				{Key: "clip.vision.patch_size", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(14)},
+				{Key: "clip.vision.spatial_merge_size", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1 << 31)},
+				{Key: "clip.vision.embedding_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(1024)},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var path string
+			if tc.tensor != "" {
+				path = writeGGUFWithTensor(t, tc.kvs, tc.tensor, tc.dims, GGMLTypeF32)
+			} else {
+				path = writeProjectorGGUF(t, tc.kvs)
+			}
+			f, err := ParseGGUFFile(path)
+			require.NoError(t, err)
+
+			e := f.EstimateLLaMACppRun(tc.opts...)
+			require.Greater(t, len(e.Devices), 1, "expected an offload device")
+			assert.Equal(t, GGUFBytesScalar(math.MaxUint64), e.Devices[1].Computation.Compute, "compute wrapped back to a small value")
+			if tc.wantInput {
+				assert.Equal(t, GGUFBytesScalar(math.MaxUint64), e.Devices[1].Computation.Input, "input wrapped back to a small value")
+			}
+		})
+	}
+}
+
+// TestGGUFFile_SummarizeItem_SubtractAfterSaturation covers F-02: the
+// SummarizeItem NonUMA path must branch before summing, not subtract after
+// saturating. An unused secondary GPU with a saturated compute or weight field
+// must report its retained footprint (nonUMAVramFootprint + fp + kv), never
+// collapsing to zero.
+func TestGGUFFile_SummarizeItem_SubtractAfterSaturation(t *testing.T) {
+	const nonUMAVram = uint64(256 << 20)
+	e := LLaMACppRunEstimate{
+		Devices: []LLaMACppRunDeviceUsage{
+			{Footprint: GGUFBytesScalar(100)},
+			{
+				Position:        0,
+				HandleLastLayer: 0,
+				Footprint:       GGUFBytesScalar(200),
+				Weight:          LLaMACppWeightMemoryUsage{Compute: GGUFBytesScalar(math.MaxUint64)},
+				Computation:     LLaMACppComputationMemoryUsage{Compute: GGUFBytesScalar(math.MaxUint64)},
+			},
+			{
+				Position:        1,
+				HandleLastLayer: -1,
+				Footprint:       GGUFBytesScalar(100),
+				Weight:          LLaMACppWeightMemoryUsage{Compute: GGUFBytesScalar(math.MaxUint64)},
+				KVCache:         LLaMACppKVCacheMemoryUsage{Key: GGUFBytesScalar(50)},
+				Computation:     LLaMACppComputationMemoryUsage{Compute: GGUFBytesScalar(math.MaxUint64)},
+			},
+		},
+	}
+
+	emi := e.SummarizeItem(true, 150<<20, nonUMAVram)
+	require.Len(t, emi.VRAMs, 2)
+	assert.Equal(t, GGUFBytesScalar(math.MaxUint64), emi.VRAMs[0].NonUMA)
+	assert.Equal(t, GGUFBytesScalar(nonUMAVram+100+50), emi.VRAMs[1].NonUMA)
+}
+
+// TestGGUFFile_SummarizeItem_UMARetainedWeights verifies the SummarizeItem UMA
+// accounting keeps the retained-weight semantics while using saturating
+// arithmetic. Without mmap and fully offloaded, llama.cpp keeps the output and
+// overridden-compute tensors resident on the host, so they must be added back,
+// not subtracted. In the mmap VRAM path a device retains the offloaded weights
+// only when it is remote, holds a split layer, or is the projector; the
+// retaining branch must count them exactly once, not twice.
+func TestGGUFFile_SummarizeItem_UMARetainedWeights(t *testing.T) {
+	t.Run("ram full offload without mmap adds retained weights", func(t *testing.T) {
+		e := LLaMACppRunEstimate{
+			FullOffloaded: true,
+			Devices: []LLaMACppRunDeviceUsage{
+				{
+					Footprint: GGUFBytesScalar(100),
+					Weight: LLaMACppWeightMemoryUsage{
+						Compute:           GGUFBytesScalar(1000),
+						Output:            GGUFBytesScalar(50),
+						ComputeOverridden: GGUFBytesScalar(30),
+					},
+					KVCache:     LLaMACppKVCacheMemoryUsage{Key: GGUFBytesScalar(10), Value: GGUFBytesScalar(20)},
+					Computation: LLaMACppComputationMemoryUsage{Compute: GGUFBytesScalar(5)},
+				},
+			},
+		}
+
+		emi := e.SummarizeItem(false, 0, 0)
+
+		// fp + kv + cp + Output + ComputeOverridden = 100 + 30 + 5 + 50 + 30.
+		assert.Equal(t, GGUFBytesScalar(215), emi.RAM.UMA)
+	})
+
+	t.Run("ram mmap with saturated footprint and weights stays saturated", func(t *testing.T) {
+		e := LLaMACppRunEstimate{
+			Devices: []LLaMACppRunDeviceUsage{
+				{
+					Footprint: GGUFBytesScalar(math.MaxUint64),
+					Weight:    LLaMACppWeightMemoryUsage{Compute: GGUFBytesScalar(math.MaxUint64)},
+				},
+			},
+		}
+
+		emi := e.SummarizeItem(true, 150<<20, 0)
+
+		assert.Equal(t, GGUFBytesScalar(math.MaxUint64), emi.RAM.UMA)
+		assert.Equal(t, GGUFBytesScalar(math.MaxUint64), emi.RAM.NonUMA)
+	})
+
+	t.Run("vram mmap retaining device counts weights once", func(t *testing.T) {
+		e := LLaMACppRunEstimate{
+			Devices: []LLaMACppRunDeviceUsage{
+				{Footprint: GGUFBytesScalar(1)},
+				{
+					Footprint: GGUFBytesScalar(10),
+					Weight:    LLaMACppWeightMemoryUsage{Compute: GGUFBytesScalar(1000)},
+					KVCache:   LLaMACppKVCacheMemoryUsage{Key: GGUFBytesScalar(10), Value: GGUFBytesScalar(20)},
+					Remote:    true,
+				},
+			},
+		}
+
+		emi := e.SummarizeItem(true, 0, 0)
+
+		require.Len(t, emi.VRAMs, 1)
+		// fp + wg + kv = 10 + 1000 + 30, counted once.
+		assert.Equal(t, GGUFBytesScalar(1040), emi.VRAMs[0].UMA)
+	})
+
+	t.Run("vram mmap dropping device excludes weights", func(t *testing.T) {
+		e := LLaMACppRunEstimate{
+			Devices: []LLaMACppRunDeviceUsage{
+				{Footprint: GGUFBytesScalar(1)},
+				{
+					Footprint:       GGUFBytesScalar(10),
+					Weight:          LLaMACppWeightMemoryUsage{Compute: GGUFBytesScalar(1000)},
+					KVCache:         LLaMACppKVCacheMemoryUsage{Key: GGUFBytesScalar(10), Value: GGUFBytesScalar(20)},
+					HandleLastLayer: -1,
+				},
+			},
+		}
+
+		emi := e.SummarizeItem(true, 0, 0)
+
+		require.Len(t, emi.VRAMs, 1)
+		// fp + kv = 10 + 30.
+		assert.Equal(t, GGUFBytesScalar(40), emi.VRAMs[0].UMA)
+	})
+
+	t.Run("vram mmap dropping device with saturated footprint stays saturated", func(t *testing.T) {
+		e := LLaMACppRunEstimate{
+			Devices: []LLaMACppRunDeviceUsage{
+				{Footprint: GGUFBytesScalar(1)},
+				{
+					Footprint:       GGUFBytesScalar(math.MaxUint64),
+					Weight:          LLaMACppWeightMemoryUsage{Compute: GGUFBytesScalar(math.MaxUint64)},
+					HandleLastLayer: -1,
+				},
+			},
+		}
+
+		emi := e.SummarizeItem(true, 0, 0)
+
+		require.Len(t, emi.VRAMs, 1)
+		assert.Equal(t, GGUFBytesScalar(math.MaxUint64), emi.VRAMs[0].UMA)
+	})
+}
+
+func TestGGUFFile_EstimateLLaMACppRun_ContextLengthGuard(t *testing.T) {
+	// A file declaring context_length >= 2^64-255 would wrap GGMLPadding.
+	// After clamping to math.MaxInt32, the estimate must not collapse.
+	f, err := ParseGGUFFile(writeProjectorGGUF(t, []GGUFMetadataKV{
+		{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "llama"},
+		{Key: "llama.embedding_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(4096)},
+		{Key: "llama.context_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(math.MaxUint64 - 100)},
+		{Key: "llama.block_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1)},
+		{Key: "llama.attention.head_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(8)},
+		{Key: "llama.attention.causal", ValueType: GGUFMetadataValueTypeBool, Value: true},
+	}))
+	require.NoError(t, err)
+
+	e := f.EstimateLLaMACppRun()
+	assert.Equal(t, uint64(1)<<31, e.ContextSize)
+	require.Greater(t, len(e.Devices), 1)
+	assert.NotZero(t, e.Devices[1].KVCache.Sum())
+	assert.NotZero(t, e.Devices[0].Computation.Input)
+}
+
+func TestGGUFFile_EstimateLLaMACppRun_NaNGuard(t *testing.T) {
+	cases := []struct {
+		name string
+		kvs  []GGUFMetadataKV
+	}{
+		{
+			name: "zero embedding length",
+			kvs: []GGUFMetadataKV{
+				{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "llama"},
+				{Key: "llama.embedding_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(0)},
+				{Key: "llama.context_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(4096)},
+				{Key: "llama.block_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1)},
+				{Key: "llama.attention.head_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1)},
+				{Key: "llama.attention.causal", ValueType: GGUFMetadataValueTypeBool, Value: true},
+			},
+		},
+		{
+			name: "zero context length",
+			kvs: []GGUFMetadataKV{
+				{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "llama"},
+				{Key: "llama.embedding_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(4096)},
+				{Key: "llama.context_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(0)},
+				{Key: "llama.block_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1)},
+				{Key: "llama.attention.head_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(8)},
+				{Key: "llama.attention.causal", ValueType: GGUFMetadataValueTypeBool, Value: true},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := ParseGGUFFile(writeProjectorGGUF(t, tc.kvs))
+			require.NoError(t, err)
+
+			e := f.EstimateLLaMACppRun(WithDeviceMetrics([]GGUFRunDeviceMetric{{FLOPS: 1000, UpBandwidth: 1000, DownBandwidth: 1000}}))
+			assert.Nil(t, e.MaximumTokensPerSecond)
+			_, err = json.Marshal(e.Summarize(true, 0, 0))
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestGGUFFile_EstimateLLaMACppRun_EstimatorOverflow(t *testing.T) {
+	t.Run("embedding_length saturates footprint and input", func(t *testing.T) {
+		f, err := ParseGGUFFile(writeProjectorGGUF(t, []GGUFMetadataKV{
+			{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "llama"},
+			{Key: "llama.embedding_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(1 << 63)},
+			{Key: "llama.context_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(4096)},
+			{Key: "llama.block_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1)},
+			{Key: "llama.attention.head_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(8)},
+			{Key: "llama.attention.causal", ValueType: GGUFMetadataValueTypeBool, Value: true},
+		}))
+		require.NoError(t, err)
+
+		e := f.EstimateLLaMACppRun()
+		assert.Equal(t, GGUFBytesScalar(math.MaxUint64), e.Devices[0].Footprint)
+		assert.Equal(t, GGUFBytesScalar(math.MaxUint64), e.Devices[0].Computation.Input)
+	})
+
+	t.Run("head_count_kv saturates f16 and quantized kv cache", func(t *testing.T) {
+		f, err := ParseGGUFFile(writeProjectorGGUF(t, []GGUFMetadataKV{
+			{Key: "general.architecture", ValueType: GGUFMetadataValueTypeString, Value: "llama"},
+			{Key: "llama.embedding_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(4096)},
+			{Key: "llama.context_length", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(4096)},
+			{Key: "llama.block_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(1)},
+			{Key: "llama.attention.head_count", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(8)},
+			{Key: "llama.attention.head_count_kv", ValueType: GGUFMetadataValueTypeUint64, Value: uint64(1 << 62)},
+			{Key: "llama.attention.key_length", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(128)},
+			{Key: "llama.attention.value_length", ValueType: GGUFMetadataValueTypeUint32, Value: uint32(128)},
+			{Key: "llama.attention.causal", ValueType: GGUFMetadataValueTypeBool, Value: true},
+		}))
+		require.NoError(t, err)
+
+		e := f.EstimateLLaMACppRun()
+		require.Greater(t, len(e.Devices), 1)
+		assert.Equal(t, GGUFBytesScalar(math.MaxUint64), e.Devices[1].KVCache.Key)
+		assert.Equal(t, GGUFBytesScalar(math.MaxUint64), e.Devices[1].KVCache.Value)
+
+		eq := f.EstimateLLaMACppRun(
+			WithFlashAttention(),
+			WithLLaMACppCacheKeyType(GGMLTypeQ8_0),
+			WithLLaMACppCacheValueType(GGMLTypeQ8_0),
+		)
+		assert.Equal(t, GGUFBytesScalar(math.MaxUint64), eq.Devices[1].KVCache.Key)
+		assert.Equal(t, GGUFBytesScalar(math.MaxUint64), eq.Devices[1].KVCache.Value)
+	})
 }
