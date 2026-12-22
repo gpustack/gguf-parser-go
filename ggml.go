@@ -160,9 +160,12 @@ func (t GGMLType) RowSizeOf(dimensions []uint64) uint64 {
 	}
 
 	// https://github.com/ggerganov/ggml/blob/a10a8b880c059b3b29356eb9a9f8df72f03cdb6a/src/ggml.c#L2640-L2643
-	ds := tt.TypeSize * dimensions[0] / tt.BlockSize // Row size
+	if tt.BlockSize == 0 {
+		panic(fmt.Errorf("invalid block size for type: %v", t))
+	}
+	ds := satMulDiv(tt.TypeSize, dimensions[0], tt.BlockSize) // Row size
 	for i := 1; i < len(dimensions); i++ {
-		ds *= dimensions[i]
+		ds = satMul(ds, dimensions[i])
 	}
 	return ds
 }

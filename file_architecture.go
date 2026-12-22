@@ -1879,15 +1879,22 @@ func (ga GGUFArchitecture) emitsLogitsAtEveryPosition() bool {
 	return slices.Contains([]string{"eagle3"}, ga.Architecture)
 }
 
+// ssmGroupStateSize returns 2 * SSMGroupCount * SSMStateSize, the combined
+// group-state width shared by Mamba2's fused projection and convolution state
+// calculations.
+func (ga GGUFArchitecture) ssmGroupStateSize() uint64 {
+	return satMul(2, uint64(ga.SSMGroupCount), uint64(ga.SSMStateSize))
+}
+
 // ssmProjectionRows are the rows a mamba2 block holds per token: the fused zx
 // projection, twice the inner width plus the group state, and one
 // convolution-width row, the inner width plus the group state, both f32, see
 // build_mamba2_layer in llama.cpp. Every factor widens to uint64 before the
 // product, as the fields are uint32.
 func (ga GGUFArchitecture) ssmProjectionRows(nTokens uint64) (zx, conv uint64) {
-	groupState := 2 * uint64(ga.SSMGroupCount) * uint64(ga.SSMStateSize)
-	zx = GGMLTypeF32.RowSizeOf([]uint64{2*uint64(ga.SSMInnerSize) + groupState, nTokens})
-	conv = GGMLTypeF32.RowSizeOf([]uint64{uint64(ga.SSMInnerSize) + groupState, nTokens})
+	groupState := ga.ssmGroupStateSize()
+	zx = GGMLTypeF32.RowSizeOf([]uint64{satAdd(satMul(2, uint64(ga.SSMInnerSize)), groupState), nTokens})
+	conv = GGMLTypeF32.RowSizeOf([]uint64{satAdd(uint64(ga.SSMInnerSize), groupState), nTokens})
 	return zx, conv
 }
 
@@ -1900,7 +1907,7 @@ func (ga GGUFArchitecture) ssmConvolutionStateSize() uint64 {
 	if ga.SSMConvolutionKernel == 0 {
 		return 0
 	}
-	return (uint64(ga.SSMConvolutionKernel) - 1) * (uint64(ga.SSMInnerSize) + 2*uint64(ga.SSMGroupCount)*uint64(ga.SSMStateSize))
+	return satMul(uint64(ga.SSMConvolutionKernel)-1, satAdd(uint64(ga.SSMInnerSize), ga.ssmGroupStateSize()))
 }
 
 // buildsMemorylessGraph reports whether llama.cpp serves this architecture

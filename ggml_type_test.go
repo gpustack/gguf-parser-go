@@ -1,6 +1,11 @@
 package gguf_parser
 
-import "testing"
+import (
+	"math"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
 
 // The three types llama.cpp defines above MXFP4. Block sizes come from
 // ggml/src/ggml-common.h: QK1_0 128, QK2_0 64, QK_NVFP4 64 with a 16-value
@@ -49,5 +54,69 @@ func TestGGMLType_TraitsMatchLlamaCpp(t *testing.T) {
 func TestGGMLType_CountMatchesLlamaCpp(t *testing.T) {
 	if _GGMLTypeCount != 44 {
 		t.Fatalf("_GGMLTypeCount = %d, llama.cpp ggml_type ends at 44", _GGMLTypeCount)
+	}
+}
+
+func TestGGMLType_RowSizeOf_Saturates(t *testing.T) {
+	cases := []struct {
+		name string
+		typ  GGMLType
+		dims []uint64
+		want uint64
+	}{
+		{
+			name: "f32 in-range product",
+			typ:  GGMLTypeF32,
+			dims: []uint64{4096, 1024},
+			want: 4 * 4096 * 1024,
+		},
+		{
+			name: "f32 overflowing product saturates",
+			typ:  GGMLTypeF32,
+			dims: []uint64{1 << 62, 1 << 62},
+			want: math.MaxUint64,
+		},
+		{
+			name: "q8_k in-range 128-bit quotient stays exact",
+			typ:  GGMLTypeQ8_K, // TypeSize=292, BlockSize=256
+			dims: []uint64{1 << 63},
+			want: 292 * (1 << 55),
+		},
+		{
+			name: "q8_k overflowing 128-bit quotient saturates",
+			typ:  GGMLTypeQ8_K,
+			dims: []uint64{math.MaxUint64},
+			want: math.MaxUint64,
+		},
+		{
+			name: "q8_k multi-dim overflow saturates",
+			typ:  GGMLTypeQ8_K,
+			dims: []uint64{1 << 63, 2},
+			want: math.MaxUint64,
+		},
+		{
+			name: "q8_0 overflowing quotient saturates",
+			typ:  GGMLTypeQ8_0, // TypeSize=34, BlockSize=32
+			dims: []uint64{math.MaxUint64},
+			want: math.MaxUint64,
+		},
+		{
+			name: "q4_k in-range 128-bit quotient stays exact",
+			typ:  GGMLTypeQ4_K, // TypeSize=144, BlockSize=256
+			dims: []uint64{math.MaxUint64},
+			want: 10376293541461622783,
+		},
+		{
+			name: "q4_k multi-dim overflow saturates",
+			typ:  GGMLTypeQ4_K,
+			dims: []uint64{math.MaxUint64, 2},
+			want: math.MaxUint64,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, tc.typ.RowSizeOf(tc.dims))
+		})
 	}
 }

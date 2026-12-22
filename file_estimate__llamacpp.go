@@ -345,28 +345,28 @@ func estimateLLaMACppRecurrentComputeFloor(
 	floor := uint64(0)
 	switch a.Architecture {
 	case "rwkv7":
-		floor = _LMCMeasuredRWKV7PeakRows * embdRow
+		floor = satMul(_LMCMeasuredRWKV7PeakRows, embdRow)
 	case "arwkv7":
-		floor = _LMCMeasuredARWKV7PeakRows * embdRow
+		floor = satMul(_LMCMeasuredARWKV7PeakRows, embdRow)
 	case "rwkv6":
-		floor = _LMCMeasuredRWKV6PeakRows * embdRow
+		floor = satMul(_LMCMeasuredRWKV6PeakRows, embdRow)
 	case "rwkv6qwen2":
-		floor = _LMCMeasuredRWKV6Qwen2PeakRows * embdRow
+		floor = satMul(_LMCMeasuredRWKV6Qwen2PeakRows, embdRow)
 	}
 	if a.SSMInnerSize > 0 {
 		zx, conv := a.ssmProjectionRows(nTokens)
-		floor = max(floor, zx+
-			2*conv+ // the two convolution-width rows
-			2*embdRow+ // the stranded residual rows
-			zx/_LMCMeasuredSSMFragmentedZxDivisor)
+		floor = max(floor, satAdd(zx,
+			satMul(2, conv),    // the two convolution-width rows
+			satMul(2, embdRow), // the stranded residual rows
+			zx/_LMCMeasuredSSMFragmentedZxDivisor))
 	}
-	cp = max(cp, floor) + 2*embdRow // every recurrent graph strands two residual rows
+	cp = satAdd(max(cp, floor), satMul(2, embdRow)) // every recurrent graph strands two residual rows
 	if boundary {
 		var w uint64
 		for _, l := range tfLs[0].Search(_LMCLayerWeightRegex) {
 			w = max(w, l.Bytes())
 		}
-		cp += w
+		satAddTo(&cp, w)
 	}
 	return cp
 }
@@ -431,7 +431,11 @@ type _LMCFlashStagedSlots struct {
 // stack of the given row: at most one activation row per slot, see
 // _LMCMeasuredStagedFFNSlots.
 func (s _LMCFlashStagedSlots) strandedUnder(act uint64) uint64 {
-	return min(s.loadAttnInc, act) + min(s.wAttnSlot, act) + _LMCMeasuredStagedFFNSlots*min(s.wFfnSlot, act)
+	return satAdd(
+		min(s.loadAttnInc, act),
+		min(s.wAttnSlot, act),
+		satMul(_LMCMeasuredStagedFFNSlots, min(s.wFfnSlot, act)),
+	)
 }
 
 // estimateLLaMACppFlashFFNActivations sizes the widest run of FFN activations
@@ -443,8 +447,9 @@ func estimateLLaMACppFlashFFNActivations(
 	nTokens, embdRow uint64, slots _LMCFlashStagedSlots, gated bool,
 ) (acts, strand, lastAct uint64) {
 	if a.ExpertCount > 0 || a.ExpertUsedCount > 0 {
-		acts += GGMLTypeF32.RowSizeOf([]uint64{uint64(a.ExpertCount), a.EmbeddingLength}) // ffn_gate_input
-		acts += GGMLTypeF32.RowSizeOf([]uint64{uint64(a.ExpertCount), nTokens})           // ffn_moe_logits
+		satAddTo(&acts,
+			GGMLTypeF32.RowSizeOf([]uint64{uint64(a.ExpertCount), a.EmbeddingLength}), // ffn_gate_input
+			GGMLTypeF32.RowSizeOf([]uint64{uint64(a.ExpertCount), nTokens}))           // ffn_moe_logits
 		nFFExp := a.ExpertFeedForwardLength
 		if nFFExp == 0 {
 			// Some files do not declare <arch>.expert_feed_forward_length.
@@ -462,26 +467,26 @@ func estimateLLaMACppFlashFFNActivations(
 		act := GGMLTypeF32.RowSizeOf([]uint64{nFFExp, uint64(a.ExpertUsedCount), nTokens})
 		down := GGMLTypeF32.RowSizeOf([]uint64{a.EmbeddingLength, uint64(a.ExpertUsedCount), nTokens}) // ffn_moe_down
 		lastAct = act
-		stack := 3 * act
+		stack := satMul(3, act)
 		if a.ExpertSharedFeedForwardLength > 0 {
 			// The shared expert runs beside the routed ones.
-			stack += 3 * GGMLTypeF32.RowSizeOf([]uint64{a.ExpertSharedFeedForwardLength, nTokens})
+			satAddTo(&stack, satMul(3, GGMLTypeF32.RowSizeOf([]uint64{a.ExpertSharedFeedForwardLength, nTokens})))
 		}
-		if down > 2*act {
+		if down > satMul(2, act) {
 			// The down projection cannot reuse the hole the gate and up
 			// activations free, so all four stages hold slots at once.
-			stack += down
+			satAddTo(&stack, down)
 		}
 		if slots.boundary {
-			actsPhase := stack + slots.strandedUnder(act)
-			downMoment := act + // the swiglu product
-				slots.wFfnSlot + // the staged expert weight
-				slots.wAttnSlot + // the staged attention weight
-				down + // ffn_moe_down
-				slots.stagedKV // the host layer's K and V rows
-			acts += max(actsPhase, downMoment)
+			actsPhase := satAdd(stack, slots.strandedUnder(act))
+			downMoment := satAdd(act, // the swiglu product
+				slots.wFfnSlot,  // the staged expert weight
+				slots.wAttnSlot, // the staged attention weight
+				down,            // ffn_moe_down
+				slots.stagedKV)  // the host layer's K and V rows
+			satAddTo(&acts, max(actsPhase, downMoment))
 		} else {
-			acts += stack
+			satAddTo(&acts, stack)
 		}
 		// A mixture whose graph also holds dense blocks frees a dense-sized
 		// hole between layers. When that hole is smaller than the mixture's
@@ -494,7 +499,7 @@ func estimateLLaMACppFlashFFNActivations(
 		if denseFF > 0 && denseFF != nFFExp {
 			for _, hl := range hostLayers {
 				if len(hl.Search(_LMCExpertUpWeightRegex)) == 0 {
-					strand = 3 * GGMLTypeF32.RowSizeOf([]uint64{denseFF, nTokens})
+					strand = satMul(3, GGMLTypeF32.RowSizeOf([]uint64{denseFF, nTokens}))
 					break
 				}
 			}
@@ -511,29 +516,29 @@ func estimateLLaMACppFlashFFNActivations(
 			}
 		}
 		act := GGMLTypeF32.RowSizeOf([]uint64{nFF, nTokens})
-		actStack := act + embdRow // a gateless MLP: the activation reuses the up slot, the down output rides beside it
+		actStack := satAdd(act, embdRow) // a gateless MLP: the activation reuses the up slot, the down output rides beside it
 		switch {
 		case gated:
-			actStack = 3 * act // gate, up and the GLU product hold rows at once
-		case nFFMeta > 0 && nFF >= 2*nFFMeta:
-			actStack = act + act/2 + embdRow // fused GLU: the product holds half a row beside the up row
+			actStack = satMul(3, act) // gate, up and the GLU product hold rows at once
+		case nFFMeta > 0 && nFF >= satMul(2, nFFMeta):
+			actStack = satAdd(act, act/2, embdRow) // fused GLU: the product holds half a row beside the up row
 		}
 		lastAct = act
 		if slots.boundary {
-			actsPhase := actStack + slots.strandedUnder(act)
-			downMoment := act + // the up activation
-				slots.wFfnSlot + // the staged FFN weight
-				slots.wAttnSlot + // the staged attention weight
-				embdRow + // ffn_out
-				slots.stagedKV // the host layer's K and V rows
+			actsPhase := satAdd(actStack, slots.strandedUnder(act))
+			downMoment := satAdd(act, // the up activation
+				slots.wFfnSlot,  // the staged FFN weight
+				slots.wAttnSlot, // the staged attention weight
+				embdRow,         // ffn_out
+				slots.stagedKV)  // the host layer's K and V rows
 			if !gated {
 				// Only the small down output follows, so the freed up-weight
 				// hole strands under the peak.
-				downMoment += slots.wFfnSlot2
+				satAddTo(&downMoment, slots.wFfnSlot2)
 			}
-			acts += max(actsPhase, downMoment)
+			satAddTo(&acts, max(actsPhase, downMoment))
 		} else {
-			acts += actStack
+			satAddTo(&acts, actStack)
 		}
 	}
 	return acts, strand, lastAct
@@ -547,13 +552,13 @@ func estimateLLaMACppFlashComputeMoments(
 ) (attnInc, ffnInc uint64) {
 	// One layer's working set around the attention node.
 	embdRow := GGMLTypeF32.RowSizeOf([]uint64{a.EmbeddingLength, nTokens})
-	attnQ := GGMLTypeF32.RowSizeOf([]uint64{uint64(a.AttentionKeyLength) * a.AttentionHeadCount, nTokens})
-	attnK := GGMLTypeF32.RowSizeOf([]uint64{uint64(a.AttentionKeyLength) * a.AttentionHeadCountKV, nTokens})
-	attnV := GGMLTypeF32.RowSizeOf([]uint64{uint64(a.AttentionValueLength) * a.AttentionHeadCountKV, nTokens})
+	attnQ := GGMLTypeF32.RowSizeOf([]uint64{satMul(uint64(a.AttentionKeyLength), a.AttentionHeadCount), nTokens})
+	attnK := GGMLTypeF32.RowSizeOf([]uint64{satMul(uint64(a.AttentionKeyLength), a.AttentionHeadCountKV), nTokens})
+	attnV := GGMLTypeF32.RowSizeOf([]uint64{satMul(uint64(a.AttentionValueLength), a.AttentionHeadCountKV), nTokens})
 	kqMask := GGMLTypeF16.RowSizeOf([]uint64{nKV, nTokens})
 	if a.AttentionSlidingWindow > 0 {
 		// A sliding-window graph builds a windowed mask next to the full one.
-		kqMask *= 2
+		kqMask = satMul(kqMask, 2)
 	}
 
 	// A latent-attention graph decompresses K and V through low-rank rows that
@@ -561,7 +566,7 @@ func estimateLLaMACppFlashComputeMoments(
 	archRows := uint64(0)
 	for _, tl := range allLayers {
 		if len(tl.Search(_LMCLatentAttentionRegex)) != 0 {
-			archRows = 2 * embdRow
+			archRows = satMul(2, embdRow)
 			break
 		}
 	}
@@ -569,7 +574,7 @@ func estimateLLaMACppFlashComputeMoments(
 	// The largest weights of any host layer, staged on the device as split
 	// inputs, one layer at a time. Every host layer counts: a mixture with
 	// leading dense blocks keeps its expert tensors past block zero.
-	slots := _LMCFlashStagedSlots{boundary: boundary, loadAttnInc: loadAttnInc, stagedKV: attnK + attnV}
+	slots := _LMCFlashStagedSlots{boundary: boundary, loadAttnInc: loadAttnInc, stagedKV: satAdd(attnK, attnV)}
 	if a.buildsMemorylessGraph() {
 		// A memoryless graph has no cache tensors to stage; only weights cross.
 		slots.stagedKV = 0
@@ -592,68 +597,68 @@ func estimateLLaMACppFlashComputeMoments(
 	// The FLASH_ATTN_EXT allocation. On CUDA and ROCm it is the f32 output plus
 	// room to convert one layer's K and V to f16 when the cache is quantized,
 	// see ggml_cuda_flash_attn_ext_get_alloc_size.
-	faAlloc := GGMLTypeF32.RowSizeOf([]uint64{uint64(a.AttentionValueLength) * a.AttentionHeadCount, nTokens})
+	faAlloc := GGMLTypeF32.RowSizeOf([]uint64{satMul(uint64(a.AttentionValueLength), a.AttentionHeadCount), nTokens})
 	if *o.LMCCacheKeyType != GGMLTypeF16 {
-		faAlloc += GGMLTypeF16.RowSizeOf([]uint64{uint64(a.AttentionKeyLength), nKV, a.AttentionHeadCountKV})
+		satAddTo(&faAlloc, GGMLTypeF16.RowSizeOf([]uint64{uint64(a.AttentionKeyLength), nKV, a.AttentionHeadCountKV}))
 	}
 	if *o.LMCCacheValueType != GGMLTypeF16 {
-		faAlloc += GGMLTypeF16.RowSizeOf([]uint64{uint64(a.AttentionValueLength), nKV, a.AttentionHeadCountKV})
+		satAddTo(&faAlloc, GGMLTypeF16.RowSizeOf([]uint64{uint64(a.AttentionValueLength), nKV, a.AttentionHeadCountKV}))
 	}
 
 	// The attention moment: the rows alive at the FLASH_ATTN_EXT node.
-	attnInc = archRows +
-		embdRow + // l_out, the residual
-		embdRow + // the norm output
-		embdRow + // attn_out
-		attnQ + // Qcur
-		attnK + // Kcur
-		attnV + // Vcur
-		kqMask +
-		faAlloc
+	attnInc = satAdd(archRows,
+		embdRow, // l_out, the residual
+		embdRow, // the norm output
+		embdRow, // attn_out
+		attnQ,   // Qcur
+		attnK,   // Kcur
+		attnV,   // Vcur
+		kqMask,
+		faAlloc)
 	if boundary {
-		attnInc += loadAttnInc + // the host layer's K and V cache
-			slots.wAttnSlot + // its largest attention weight
-			slots.stagedKV // its K and V rows, staged a second time to cross the boundary
+		satAddTo(&attnInc, loadAttnInc, // the host layer's K and V cache
+			slots.wAttnSlot, // its largest attention weight
+			slots.stagedKV)  // its K and V rows, staged a second time to cross the boundary
 	}
 
 	// The FFN moment: the slots the attention node stranded, the mask, the
 	// FFN input, and the widest run of FFN activations.
-	ffnInc = archRows +
-		embdRow + // l_out, the residual
-		attnQ + // the stranded Qcur slot
-		embdRow + // ffn_inp
-		embdRow + // the stranded norm slot
-		embdRow + // the stranded attn_out slot
-		kqMask
+	ffnInc = satAdd(archRows,
+		embdRow, // l_out, the residual
+		attnQ,   // the stranded Qcur slot
+		embdRow, // ffn_inp
+		embdRow, // the stranded norm slot
+		embdRow, // the stranded attn_out slot
+		kqMask)
 	acts, strand, lastAct := estimateLLaMACppFlashFFNActivations(
 		a, hostLayers, allLayers, nTokens, embdRow, slots, gated)
-	ffnInc += acts
+	satAddTo(&ffnInc, acts)
 	strand = min(strand, faAlloc)
-	attnInc += strand
+	satAddTo(&attnInc, strand)
 	if boundary {
-		ffnInc += strand
+		satAddTo(&ffnInc, strand)
 	}
 	attnMeasured, ffnMeasured, ssmMeasured := estimateLLaMACppMeasuredFamilyRows(a, embdRow, lastAct, slots)
-	attnInc += attnMeasured
-	ffnInc += ffnMeasured
+	satAddTo(&attnInc, attnMeasured)
+	satAddTo(&ffnInc, ffnMeasured)
 	if a.AttentionSlidingWindow > 0 {
 		// An interleaved graph keeps the global layer's FLASH_ATTN_EXT scratch
 		// alive under the windowed layer's FFN peak.
-		ffnInc += faAlloc
+		satAddTo(&ffnInc, faAlloc)
 	}
 	// A hybrid's recurrent blocks hold their own moment: the fused zx
 	// projection, two convolution-width rows, the residuals and a
 	// fragmentation share, sized from the mamba2 graph.
 	if a.SSMInnerSize > 0 {
 		zx, conv := a.ssmProjectionRows(nTokens)
-		ssm := zx +
-			2*conv + // the two convolution-width rows
-			4*embdRow + // the residual rows the block holds
-			zx/_LMCMeasuredSSMFragmentedZxDivisor +
-			kqMask +
-			ssmMeasured
+		ssm := satAdd(zx,
+			satMul(2, conv),    // the two convolution-width rows
+			satMul(4, embdRow), // the residual rows the block holds
+			zx/_LMCMeasuredSSMFragmentedZxDivisor,
+			kqMask,
+			ssmMeasured)
 		if boundary {
-			ssm += loadAttnInc + slots.wAttnSlot
+			satAddTo(&ssm, loadAttnInc, slots.wAttnSlot)
 		}
 		ffnInc = max(ffnInc, ssm)
 	}
@@ -670,13 +675,13 @@ func estimateLLaMACppMeasuredFamilyRows(
 	case "qwen3vl", "qwen3vlmoe":
 		// The deepstack embedding rides beside the residual through the
 		// whole graph, at both moments.
-		attnInc = _LMCMeasuredQwen3VLDeepstackRows * embdRow
-		ffnInc = _LMCMeasuredQwen3VLDeepstackRows * embdRow
+		attnInc = satMul(_LMCMeasuredQwen3VLDeepstackRows, embdRow)
+		ffnInc = satMul(_LMCMeasuredQwen3VLDeepstackRows, embdRow)
 	case "plamo2", "nemotron_h":
 		// These blocks hold the ssm and FFN working sets together.
-		ssmInc = lastAct + embdRow
+		ssmInc = satAdd(lastAct, embdRow)
 	case "graniteswitch":
-		ffnInc = _LMCMeasuredGraniteSwitchRouterRows * embdRow
+		ffnInc = satMul(_LMCMeasuredGraniteSwitchRouterRows, embdRow)
 	case "mistral4":
 		// Mistral-Small-4: two staged expert tensors overlap at a host boundary.
 		if slots.boundary {
@@ -686,11 +691,11 @@ func estimateLLaMACppMeasuredFamilyRows(
 		// Nemotron-3.5-Lightning: the copies of two host layers' expert
 		// tensors overlap at a host boundary.
 		if slots.boundary {
-			ffnInc = slots.wFfnSlot + slots.wFfnSlot2
+			ffnInc = satAdd(slots.wFfnSlot, slots.wFfnSlot2)
 		}
 	case "phi2":
-		attnInc = _LMCMeasuredPhi2ResidualRows * embdRow
-		ffnInc = _LMCMeasuredPhi2ResidualRows * embdRow
+		attnInc = satMul(_LMCMeasuredPhi2ResidualRows, embdRow)
+		ffnInc = satMul(_LMCMeasuredPhi2ResidualRows, embdRow)
 	}
 	return attnInc, ffnInc, ssmInc
 }
@@ -704,9 +709,9 @@ func estimateLLaMACppGemma3nAltupMoment(
 	nKV, nTokens, loadAttnInc uint64, boundary bool,
 ) uint64 {
 	embdRow := GGMLTypeF32.RowSizeOf([]uint64{a.EmbeddingLength, nTokens})
-	am := _LMCMeasuredGemma3nAltupRows * embdRow
+	am := satMul(_LMCMeasuredGemma3nAltupRows, embdRow)
 	if l, ok := ipLs.Get("per_layer_model_proj.weight"); ok {
-		am += 2 * GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nTokens})
+		satAddTo(&am, satMul(2, GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nTokens})))
 	}
 	var nAltup uint64
 	for _, l := range tfLs[0].Search(_LMCAltupPredictCoefRegex) {
@@ -715,14 +720,16 @@ func estimateLLaMACppGemma3nAltupMoment(
 	if nAltup == 0 {
 		nAltup = _LMCMeasuredGemma3nAltupInputs
 	}
-	am += 4 * nAltup * embdRow
-	am += 2 * GGMLTypeF16.RowSizeOf([]uint64{nKV, nTokens})
+	satAddTo(&am,
+		satMul(4, nAltup, embdRow),
+		satMul(2, GGMLTypeF16.RowSizeOf([]uint64{nKV, nTokens})),
+	)
 	if boundary {
 		var wFfn uint64
 		for _, l := range tfLs[0].Search(_LMCFeedForwardWeightRegex) {
 			wFfn = max(wFfn, l.Bytes())
 		}
-		am += loadAttnInc + wFfn
+		satAddTo(&am, loadAttnInc, wFfn)
 	}
 	return am
 }
@@ -914,6 +921,14 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 		if o.LMCInMaxContextSize {
 			nContext = min(nContext, a.MaximumContextLength)
 		}
+		// Clamp the context length to math.MaxInt32 before GGMLPadding, so a
+		// garbage value cannot wrap the padding to below 256 and collapse the
+		// whole causal estimate. math.MaxInt32 matches clampInt32, which the
+		// embedding-only path already uses, and GGMLPadding(math.MaxInt32, 256)
+		// cannot wrap uint64.
+		if nContext > math.MaxInt32 {
+			nContext = math.MaxInt32
+		}
 		// Resolve the batches against the context: a causal model's logical
 		// batch cannot exceed the context, and the physical batch follows the
 		// logical one, see
@@ -981,18 +996,18 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 		// (llama_context::output_reserve, the buf_output allocation).
 		// Charging it to the output device instead reported ~700 MiB of VRAM that
 		// no card ever holds, which is enough to reject a model that fits.
-		ob := a.EmbeddingLength * nOutputs * 4 /* float32 size */
+		ob := satMul(a.EmbeddingLength, nOutputs, 4) /* float32 size */
 		if a.AttentionCausal {
-			ob += a.VocabularyLength * nOutputs * 4 /* float32 size */
+			satAddTo(&ob, satMul(a.VocabularyLength, nOutputs, 4)) /* float32 size */
 		}
 		// A speculator head scores every position it proposes, so llama.cpp reserves
 		// the full vocabulary by batch tensor on the device that holds the head. The
 		// host placement above is correct only for a decoder reserved with
 		// n_outputs = 1, which is every other architecture.
 		if fullOffload && a.emitsLogitsAtEveryPosition() {
-			e.Devices[idxOutputDevice].Footprint += GGUFBytesScalar(ob)
+			satAddTo(&e.Devices[idxOutputDevice].Footprint, GGUFBytesScalar(ob))
 		} else {
-			e.Devices[0].Footprint += GGUFBytesScalar(ob)
+			satAddTo(&e.Devices[0].Footprint, GGUFBytesScalar(ob))
 		}
 	}
 
@@ -1102,22 +1117,22 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 		var r, s uint64
 		switch {
 		case a.RWKVHeadSize > 0:
-			r = uint64(a.RWKVTokenShiftCount) * a.EmbeddingLength
-			s = uint64(a.RWKVHeadSize) * a.EmbeddingLength
+			r = satMul(uint64(a.RWKVTokenShiftCount), a.EmbeddingLength)
+			s = satMul(uint64(a.RWKVHeadSize), a.EmbeddingLength)
 		case a.ShortConvLCache > 0:
-			r = (uint64(a.ShortConvLCache) - 1) * a.EmbeddingLength
+			r = satMul(uint64(a.ShortConvLCache)-1, a.EmbeddingLength)
 		case a.KDAHeadDim > 0:
 			dConv := uint64(3)
 			if a.SSMConvolutionKernel > 0 {
 				dConv = uint64(a.SSMConvolutionKernel)
 			}
-			r = 3 * (dConv - 1) * a.AttentionHeadCount * uint64(a.KDAHeadDim)
-			s = uint64(a.KDAHeadDim) * uint64(a.KDAHeadDim) * a.AttentionHeadCount
+			r = satMul(3, dConv-1, a.AttentionHeadCount, uint64(a.KDAHeadDim))
+			s = satMul(uint64(a.KDAHeadDim), uint64(a.KDAHeadDim), a.AttentionHeadCount)
 		default:
 			r = a.ssmConvolutionStateSize()
-			s = uint64(a.SSMStateSize) * uint64(a.SSMInnerSize)
+			s = satMul(uint64(a.SSMStateSize), uint64(a.SSMInnerSize))
 		}
-		rps, sps := r*nSeq, s*nSeq
+		rps, sps := satMul(r, nSeq), satMul(s, nSeq)
 		rrs, srs := GGMLTypeF32.RowSizeOf([]uint64{rps}), GGMLTypeF32.RowSizeOf([]uint64{sps})
 
 		// Attention KV width per layer,
@@ -1148,7 +1163,7 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 		// The estimator models the unified cache: llama.cpp's kv_unified
 		// defaults false, and the non-unified case differs only in the
 		// per-stream ubatch term.
-		swas := GGMLPadding(min(nKV, a.AttentionSlidingWindow*nSeq+uint64(*o.LMCPhysicalBatchSize)), 256)
+		swas := GGMLPadding(min(nKV, satAdd(satMul(a.AttentionSlidingWindow, nSeq), uint64(*o.LMCPhysicalBatchSize))), 256)
 
 		// The main context cache holds the trunk layers for every family that
 		// bounds its caches to the trunk: the generic dense-branch filter and the
@@ -1238,9 +1253,9 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 			}, a.Architecture)
 
 		charge := func(device int, key, value, parameter uint64) {
-			e.Devices[device].KVCache.Key += GGUFBytesScalar(key)
-			e.Devices[device].KVCache.Value += GGUFBytesScalar(value)
-			e.Devices[device].Parameter.KVCache += GGUFParametersScalar(parameter)
+			satAddTo(&e.Devices[device].KVCache.Key, GGUFBytesScalar(key))
+			satAddTo(&e.Devices[device].KVCache.Value, GGUFBytesScalar(value))
+			satAddTo(&e.Devices[device].Parameter.KVCache, GGUFParametersScalar(parameter))
 		}
 		for i := uint64(0); i < a.BlockCount; i++ {
 			if a.AttentionKVFromStartLayerCount > 0 && i >= uint64(a.AttentionKVFromStartLayerCount) {
@@ -1261,26 +1276,26 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 			}
 			fullAttention, recurrent := a.memoryKindOfLayer(i)
 			if recurrent {
-				charge(device, rrs, srs, rrs+srs)
+				charge(device, rrs, srs, satAdd(rrs, srs))
 			}
 			if !fullAttention {
 				continue
 			}
-			kGQA, vGQA := akl*headsKVOfLayer(i), avl*headsKVOfLayer(i)
+			kGQA, vGQA := satMul(akl, headsKVOfLayer(i)), satMul(avl, headsKVOfLayer(i))
 			n := nKV
 			if usingSWA && a.isSWALayer(i) {
-				kGQA, vGQA = swaAkl*headsKVOfLayer(i), swaAvl*headsKVOfLayer(i)
+				kGQA, vGQA = satMul(swaAkl, headsKVOfLayer(i)), satMul(swaAvl, headsKVOfLayer(i))
 				n = swas
 			}
 			if kGQA == 0 && vGQA == 0 {
 				// Attention-free layer, a Deci-style dummy block.
 				continue
 			}
-			kps, vps := kGQA*n, vGQA*n
+			kps, vps := satMul(kGQA, n), satMul(vGQA, n)
 			charge(device,
 				o.LMCCacheKeyType.RowSizeOf([]uint64{kps}),
 				o.LMCCacheValueType.RowSizeOf([]uint64{vps}),
-				kps+vps)
+				satAdd(kps, vps))
 		}
 	}
 
@@ -1361,11 +1376,11 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 		// TODO(thxCode): so does a hybrid architecture declaring no interleaving, like Falcon-H1,
 		// but charging it here changes the estimate of architectures shipping today.
 		case a.interleavesAttention():
-			e.Devices[0].Computation.Input = GGUFBytesScalar(inpTokens + inpEmbd + inpPos + inpKQMask + inpRs + inpOutIds)
+			e.Devices[0].Computation.Input = GGUFBytesScalar(satAdd(inpTokens, inpEmbd, inpPos, inpKQMask, inpRs, inpOutIds))
 		case a.AttentionRecurrent:
-			e.Devices[0].Computation.Input = GGUFBytesScalar(inpTokens + inpEmbd + inpRs + inpOutIds)
+			e.Devices[0].Computation.Input = GGUFBytesScalar(satAdd(inpTokens, inpEmbd, inpRs, inpOutIds))
 		default:
-			e.Devices[0].Computation.Input = GGUFBytesScalar(inpTokens + inpEmbd + inpPos + inpKQMask + inpOutIds)
+			e.Devices[0].Computation.Input = GGUFBytesScalar(satAdd(inpTokens, inpEmbd, inpPos, inpKQMask, inpOutIds))
 		}
 		// Since the steps between transformer layers are serial,
 		// the allocated memory can be reused for the next layer.
@@ -1380,8 +1395,7 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 			if a.RWKVHeadSize > 0 {
 				attnInc := uint64(0)
 				for _, l := range tfLs[len(tfLs)-1].Search(regexp.MustCompile(`.*\.\d+\.(attn_norm|attn_norm_2)\.weight`)) {
-					rs := GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nBatch})
-					attnInc += rs
+					satAddTo(&attnInc, GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nBatch}))
 				}
 				ffnInc := uint64(0)
 				for _, l := range tfLs[len(tfLs)-1].Search(regexp.MustCompile(`.*\.\d+\.time_mix_(lerp_x|receptance|decay_w2|key|value|gate|w2|output)\.weight`)) { // nolint: lll
@@ -1403,16 +1417,14 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 						default:
 							rs = GGMLTypeF32.RowSizeOf([]uint64{a.EmbeddingLength, 1, nTokens, l.Dimensions[l.NDimensions-1]})
 						}
-						ffnInc += rs
+						satAddTo(&ffnInc, rs)
 					case strings.HasSuffix(l.Name, ".time_mix_output.weight"):
-						rs := GGMLTypeF32.RowSizeOf([]uint64{a.EmbeddingLength, nBatch + uint64(a.RWKVHeadSize)*nSeq})
-						ffnInc += rs
+						satAddTo(&ffnInc, GGMLTypeF32.RowSizeOf([]uint64{a.EmbeddingLength, satAdd(nBatch, satMul(uint64(a.RWKVHeadSize), nSeq))}))
 					default:
-						rs := GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nBatch})
-						ffnInc += rs
+						satAddTo(&ffnInc, GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nBatch}))
 					}
 				}
-				cp := GGUFBytesScalar(attnInc + ffnInc)
+				cp := GGUFBytesScalar(satAdd(attnInc, ffnInc))
 				cp = GGUFBytesScalar(estimateLLaMACppRecurrentComputeFloor(
 					a, tfLs, nTokens, uint64(cp), !fullOffload && nTokens >= _LMCOffloadOpMinBatchSize))
 				for i := range e.Devices[1:] {
@@ -1423,8 +1435,7 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 				convInc := GGMLTypeF32.RowSizeOf([]uint64{r, nSeq}) // F32 [n_embd_key_gqa, nSeq] reshape
 				for _, l := range tfLs[len(tfLs)-1].Search(regexp.MustCompile(`.*\.\d+\.(attn_norm|ssm_in|ssm_conv1d)\.weight`)) {
 					if !strings.HasSuffix(l.Name, ".ssm_conv1d.weight") {
-						rs := GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nTokens})
-						convInc += rs
+						satAddTo(&convInc, GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nTokens}))
 						continue
 					}
 					// The convolution input is the concatenation of the cached state
@@ -1438,22 +1449,24 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 					// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/llama-memory-hybrid-iswa.cpp#L71-L84.
 					convStateCols := max(uint64(a.SSMConvolutionKernel), 1) - 1
 					nSeqTokens := nTokens / max(nSeq, 1)
-					rs := GGMLTypeF32.RowSizeOf([]uint64{convStateCols + nSeqTokens, uint64(a.SSMInnerSize), nSeq})
-					rs += GGMLTypeF32.RowSizeOf([]uint64{nSeqTokens, uint64(a.SSMInnerSize), nSeq})
-					convInc += rs
+					satAddTo(&convInc,
+						GGMLTypeF32.RowSizeOf([]uint64{convStateCols + nSeqTokens, uint64(a.SSMInnerSize), nSeq}),
+						GGMLTypeF32.RowSizeOf([]uint64{nSeqTokens, uint64(a.SSMInnerSize), nSeq}))
 				}
 				ssmInc := uint64(0)
 				for _, l := range tfLs[len(tfLs)-1].Search(regexp.MustCompile(`.*\.\d+\.ssm_(dt\.weight|a)`)) {
 					if !strings.HasSuffix(l.Name, ".ssm_a") {
-						rs := GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nTokens})
-						ssmInc += rs
+						satAddTo(&ssmInc, GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nTokens}))
 						continue
 					}
 					// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/src/models/mamba-base.cpp#L118-L125
-					rs := GGMLTypeF32.RowSizeOf([]uint64{uint64(a.SSMInnerSize)*nTokens + uint64(a.SSMStateSize)*uint64(a.SSMInnerSize)*nSeq})
-					ssmInc += rs
+					stateDim := satAdd(
+						satMul(uint64(a.SSMInnerSize), nTokens),
+						satMul(uint64(a.SSMStateSize), uint64(a.SSMInnerSize), nSeq),
+					)
+					satAddTo(&ssmInc, GGMLTypeF32.RowSizeOf([]uint64{stateDim}))
 				}
-				cp := GGUFBytesScalar(convInc + ssmInc)
+				cp := GGUFBytesScalar(satAdd(convInc, ssmInc))
 				cp = GGUFBytesScalar(estimateLLaMACppRecurrentComputeFloor(
 					a, tfLs, nTokens, uint64(cp), !fullOffload && nTokens >= _LMCOffloadOpMinBatchSize))
 				for i := range e.Devices[1:] {
@@ -1465,10 +1478,9 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 			// A memoryless graph has no KV cache rows to stage across a host
 			// boundary.
 			if !a.buildsMemorylessGraph() {
-				rs := o.LMCCacheKeyType.RowSizeOf([]uint64{uint64(a.AttentionKeyLength), nKV, a.AttentionHeadCountKV})
-				loadAttnInc = rs // k-?
-				rs = o.LMCCacheValueType.RowSizeOf([]uint64{uint64(a.AttentionValueLength), nKV, a.AttentionHeadCountKV})
-				loadAttnInc += rs // v-?
+				loadAttnInc = satAdd(
+					o.LMCCacheKeyType.RowSizeOf([]uint64{uint64(a.AttentionKeyLength), nKV, a.AttentionHeadCountKV}),     // k-?
+					o.LMCCacheValueType.RowSizeOf([]uint64{uint64(a.AttentionValueLength), nKV, a.AttentionHeadCountKV})) // v-?
 			}
 			// A graph that adds a relative attention bias prices the quadratic
 			// attention whatever the flag says: build_attn_mha declines the
@@ -1513,31 +1525,29 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 					var rs uint64
 					switch {
 					default: // norm.
-						rs = GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nTokens})
-						offloadAttnInc += rs
+						satAddTo(&offloadAttnInc, GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nTokens}))
 					case strings.HasSuffix(l.Name, ".attn_q.weight"):
 						rs = GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[0], nTokens})
-						offloadAttnInc += rs * 2 // Qcur.
-						rs = GGMLTypeF32.RowSizeOf([]uint64{nKV, nTokens, a.AttentionHeadCount})
-						offloadAttnInc += rs // kq.
+						satAddTo(&offloadAttnInc,
+							satMul(rs, 2), // Qcur.
+							GGMLTypeF32.RowSizeOf([]uint64{nKV, nTokens, a.AttentionHeadCount})) // kq.
 						if !zeroOffload && !fullOffload {
-							offloadAttnInc += loadAttnInc
+							satAddTo(&offloadAttnInc, loadAttnInc)
 						}
 					case strings.HasSuffix(l.Name, ".attn_qkv.weight"):
 						rs = GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[0], nTokens})
-						offloadAttnInc += rs * 2 // Qcur.
-						rs = GGMLTypeF32.RowSizeOf([]uint64{nKV, nTokens, a.AttentionHeadCount})
-						offloadAttnInc += rs // kq.
-						rs = GGMLTypeF32.RowSizeOf([]uint64{a.EmbeddingLength, a.EmbeddingLength * 3})
-						offloadAttnInc += rs // wqkv.
+						satAddTo(&offloadAttnInc,
+							satMul(rs, 2), // Qcur.
+							GGMLTypeF32.RowSizeOf([]uint64{nKV, nTokens, a.AttentionHeadCount}),              // kq.
+							GGMLTypeF32.RowSizeOf([]uint64{a.EmbeddingLength, satMul(a.EmbeddingLength, 3)})) // wqkv.
 						if !zeroOffload && !fullOffload {
-							offloadAttnInc += loadAttnInc
+							satAddTo(&offloadAttnInc, loadAttnInc)
 						}
 					case strings.HasSuffix(l.Name, ".attn_q_b.weight"):
 						rs = GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nTokens})
-						offloadAttnInc += rs * 2 // q-?
-						rs = GGMLTypeF32.RowSizeOf([]uint64{nKV, nTokens, a.AttentionHeadCount})
-						offloadAttnInc += rs // kq.
+						satAddTo(&offloadAttnInc,
+							satMul(rs, 2), // q-?
+							GGMLTypeF32.RowSizeOf([]uint64{nKV, nTokens, a.AttentionHeadCount})) // kq.
 					}
 				}
 				if kqBias {
@@ -1545,24 +1555,21 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 					// node: the gathered bias rows, their contiguous
 					// permutation, and the biased kq sum.
 					rs := GGMLTypeF32.RowSizeOf([]uint64{nKV, nTokens, a.AttentionHeadCount})
-					offloadAttnInc += 3 * rs
+					satAddTo(&offloadAttnInc, satMul(rs, 3))
 				}
 			}
 			ffnInc := uint64(0)
 			for _, l := range searchLastBlock(tfLs, _LMCFeedForwardNodeWeightRegex) {
-				rs := GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nTokens})
-				ffnInc += rs
+				satAddTo(&ffnInc, GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nTokens}))
 			}
 			if a.ExpertCount > 0 || a.ExpertUsedCount > 0 {
-				rs := GGMLTypeF32.RowSizeOf([]uint64{uint64(a.ExpertCount), a.EmbeddingLength})
-				ffnInc += rs // ffn_gate_input
-				rs = GGMLTypeF32.RowSizeOf([]uint64{uint64(a.ExpertCount), nTokens})
-				ffnInc += rs // ffn_moe_logits
-				rs = GGMLTypeF32.RowSizeOf([]uint64{a.EmbeddingLength, uint64(a.ExpertUsedCount), nTokens})
-				ffnInc += rs // ffn_moe_down
+				satAddTo(&ffnInc,
+					GGMLTypeF32.RowSizeOf([]uint64{uint64(a.ExpertCount), a.EmbeddingLength}),              // ffn_gate_input
+					GGMLTypeF32.RowSizeOf([]uint64{uint64(a.ExpertCount), nTokens}),                        // ffn_moe_logits
+					GGMLTypeF32.RowSizeOf([]uint64{a.EmbeddingLength, uint64(a.ExpertUsedCount), nTokens})) // ffn_moe_down
 			}
 			if !zeroOffload {
-				e.Devices[0].Computation.Compute = GGUFBytesScalar(loadAttnInc + ffnInc)
+				e.Devices[0].Computation.Compute = GGUFBytesScalar(satAdd(loadAttnInc, ffnInc))
 			} else {
 				e.Devices[0].Computation.Compute = GGUFBytesScalar(loadAttnInc)
 			}
@@ -1583,10 +1590,10 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 					var ws uint64
 					for _, tl := range tfLs {
 						for _, l := range tl.Search(_LMCLayerWeightRegex) {
-							ws += l.Bytes()
+							satAddTo(&ws, l.Bytes())
 						}
 					}
-					cp += GGUFBytesScalar(ws)
+					satAddTo(&cp, GGUFBytesScalar(ws))
 				}
 				for i := range e.Devices[1:] {
 					e.Devices[i+1].Computation.Compute = cp
@@ -1596,7 +1603,7 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 						if e.Devices[i+1].Remote {
 							continue
 						}
-						e.Devices[i+1].Computation.Compute += GGUFBytesScalar(loadAttnInc)
+						satAddTo(&e.Devices[i+1].Computation.Compute, GGUFBytesScalar(loadAttnInc))
 						break
 					}
 				}
@@ -1606,18 +1613,15 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 		if a.AttentionCausal {
 			var outInc uint64
 			if a.AttentionRecurrent {
-				outInc += inpRs
+				satAddTo(&outInc, inpRs)
 			}
 			if l, ok := opLs.Get("output_norm.weight"); ok {
-				rs := GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nTokens})
-				outInc += rs
+				satAddTo(&outInc, GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nTokens}))
 			}
 			if l, ok := opLs.Get("output.weight"); ok {
-				rs := GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nTokens})
-				outInc += rs
+				satAddTo(&outInc, GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nTokens}))
 			} else if l, ok := ipLs.Get("token_embd.weight"); ok {
-				rs := GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nTokens})
-				outInc += rs
+				satAddTo(&outInc, GGMLTypeF32.RowSizeOf([]uint64{l.Dimensions[l.NDimensions-1], nTokens}))
 			}
 			// Host, for the same reason as the output buffer above: what the output
 			// projection produces is logits, and llama_context::output_reserve keeps
@@ -1633,7 +1637,7 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 			if a.emitsLogitsAtEveryPosition() {
 				outDev = idxOutputDevice
 			}
-			e.Devices[outDev].Computation.Output += GGUFBytesScalar(outInc)
+			satAddTo(&e.Devices[outDev].Computation.Output, GGUFBytesScalar(outInc))
 		}
 	}
 
@@ -1671,7 +1675,15 @@ func (gf *GGUFFile) estimateLLaMACppRunInModel(o *_GGUFRunEstimateOptions, a *GG
 		for i := range ltss {
 			lt += ltss[i] / ltmax * ltss[i]
 		}
-		e.MaximumTokensPerSecond = ptr.To(GGUFTokensPerSecondScalar(1 / lt))
+		// Guard against a degenerate latency model: lt is NaN (0/0 when all
+		// latencies are zero) or +Inf (nBatch == 0). A NaN MaximumTokensPerSecond
+		// breaks json.Marshal downstream; nil is the honest signal.
+		if !math.IsNaN(lt) && !math.IsInf(lt, 0) && lt > 0 {
+			tps := 1 / lt
+			if !math.IsNaN(tps) && !math.IsInf(tps, 0) && tps > 0 {
+				e.MaximumTokensPerSecond = ptr.To(GGUFTokensPerSecondScalar(tps))
+			}
+		}
 	}
 }
 
@@ -1833,7 +1845,7 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 				}
 			}
 			tokensPerSide := uint64(math.Ceil(math.Sqrt(float64(tokensMax))))
-			heightMaxSize = tokensPerSide * nPatchSize * merge
+			heightMaxSize = satMul(tokensPerSide, nPatchSize, merge)
 			widthMaxSize = heightMaxSize
 			warmupSized = true
 		}
@@ -1846,7 +1858,7 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 		}
 		nPatchesHeight := heightMaxSize / nPatchSize
 		nPatchesWidth := widthMaxSize / nPatchSize
-		nPatches = nPatchesHeight * nPatchesWidth
+		nPatches = satMul(nPatchesHeight, nPatchesWidth)
 		patchesMaxSize = 1
 		switch {
 		case a.ClipProjectorType == "internvl":
@@ -1926,7 +1938,7 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 			if widthMaxSize%nSizePatch > 0 {
 				widthPatchSize++
 			}
-			nPatches = heightPatchSize * widthPatchSize
+			nPatches = satMul(heightPatchSize, widthPatchSize)
 			if ti, ok := gf.TensorInfos.Get("mm.2.bias"); ok {
 				projectionDim = ti.Dimensions[0]
 			}
@@ -1983,7 +1995,7 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 			// The encoder still runs over the whole patch grid, so the merge
 			// counts the positions behind one output token.
 			nPatches = 64
-			if grid := nPatchesHeight * nPatchesWidth; grid >= nPatches {
+			if grid := satMul(nPatchesHeight, nPatchesWidth); grid >= nPatches {
 				nPatchesMerged = grid / nPatches
 			}
 			projectionDim = uint64(a.ClipVisionProjectionDim)
@@ -2036,15 +2048,15 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 						}
 					}
 					tokensPerSide := uint64(math.Ceil(math.Sqrt(float64(tokensMax))))
-					side := tokensPerSide * nPatchSize * merge
+					side := satMul(tokensPerSide, nPatchSize, merge)
 					if heightMaxSize > 0 && heightMaxSize < side {
 						side = heightMaxSize
 					}
 					heightMaxSize = side
 					widthMaxSize = side
 				}
-				heightPatchSize := (heightMaxSize + nPatchSize - 1) / nPatchSize
-				widthPatchSize := (widthMaxSize + nPatchSize - 1) / nPatchSize
+				heightPatchSize := satCeilDiv(heightMaxSize, nPatchSize)
+				widthPatchSize := satCeilDiv(widthMaxSize, nPatchSize)
 				// Honor the patch reduction the metadata declares,
 				// like llama.cpp does for every projector type carrying it,
 				// rounding up so the estimate never undercounts.
@@ -2058,13 +2070,13 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 					merge = uint64(a.ClipVisionProjectorScaleFactor)
 				}
 				if merge > 1 {
-					heightPatchSize = (heightPatchSize + merge - 1) / merge
-					widthPatchSize = (widthPatchSize + merge - 1) / merge
-					nPatchesMerged = merge * merge
+					heightPatchSize = satCeilDiv(heightPatchSize, merge)
+					widthPatchSize = satCeilDiv(widthPatchSize, merge)
+					nPatchesMerged = satMul(merge, merge)
 				}
-				nPatches = heightPatchSize * widthPatchSize
+				nPatches = satMul(heightPatchSize, widthPatchSize)
 				if _, ok := gf.TensorInfos.Get("v.token_embd.img_break"); ok && heightPatchSize > 0 {
-					nPatches += heightPatchSize - 1 /* [IMG_BREAK] per row */
+					satAddTo(&nPatches, heightPatchSize-1) /* [IMG_BREAK] per row */
 				}
 				projectionDim = uint64(a.ClipVisionProjectionDim)
 			}
@@ -2077,7 +2089,8 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 			// out_embd.resize(n_embd_out * n_tokens_out), so the worst case is the
 			// slice count of per-slice tokens rather than a buffer multiplier, see
 			// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd.cpp#L2602-L2610.
-			e.Devices[0].Footprint += GGUFBytesScalar(patchesMaxSize * nPatches * projectionDim * 4 /* float32 size */)
+			imageEmbed := satMul(patchesMaxSize, nPatches, projectionDim, 4) /* float32 size */
+			satAddTo(&e.Devices[0].Footprint, GGUFBytesScalar(imageEmbed))
 		}
 
 		// Computation.
@@ -2112,7 +2125,7 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 				_, hasClassEmbd = ipLs.Get("v.class_embd")
 				nPositions = nPatches
 				if hasClassEmbd {
-					nPositions += 1
+					satAddTo(&nPositions, 1)
 				}
 				switch {
 				case a.ClipProjectorType == "deepseek4v":
@@ -2120,19 +2133,19 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 					// so the encoder's positions come from the warm-up square's own patch
 					// count, the aligner grid the block layout is built from, see
 					// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-model.cpp#L4947-L4953.
-					nPositions = nPatchesHeight * nPatchesWidth
+					nPositions = satMul(nPatchesHeight, nPatchesWidth)
 				case a.ClipHasQwen2VLMerger ||
 					a.ClipProjectorType == "qwen2vl_merger" ||
 					a.ClipProjectorType == "qwen2.5vl_merger" ||
 					a.ClipProjectorType == "qwen2.5o":
-					nPositions *= 4
+					nPositions = satMul(nPositions, 4)
 				case nPatchesMerged > 1:
 					// The merged patch count is what the projector emits;
 					// the encoder attends over the patches before the merge.
 					// The class embedding, if any, is a single position and is not merged.
-					nPositions = nPatches * nPatchesMerged
+					nPositions = satMul(nPatches, nPatchesMerged)
 					if hasClassEmbd {
-						nPositions += 1
+						satAddTo(&nPositions, 1)
 					}
 				}
 				nBatch = 1
@@ -2149,25 +2162,27 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 					inpPos     = GGMLTypeI32.RowSizeOf([]uint64{nPositions})                             // I32 [n_positions]
 					inpPatches = GGMLTypeI32.RowSizeOf([]uint64{nPatches})                               // I32 [n_patches]
 				)
-				e.Devices[idx].Computation.Input += GGUFBytesScalar(inpRaw + inpRawCnt + inpPos + inpPatches)
+				satAddTo(&e.Devices[idx].Computation.Input,
+					GGUFBytesScalar(satAdd(inpRaw, inpRawCnt, inpPos, inpPatches)))
 				if a.ClipHasMiniCPMVProjector ||
 					a.ClipProjectorType == "resampler" {
-					e.Devices[idx].Computation.Input += GGUFBytesScalar(inpPosEmbd)
+					satAddTo(&e.Devices[idx].Computation.Input, GGUFBytesScalar(inpPosEmbd))
 				}
 				if hasClassEmbd {
-					e.Devices[idx].Computation.Input += GGUFBytesScalar(inpEmbd)
+					satAddTo(&e.Devices[idx].Computation.Input, GGUFBytesScalar(inpEmbd))
 				}
 				if a.ClipVisionWindowAttentionPattern > 0 { // Qwen2.5 VL
 					inpWindowIndex := GGMLTypeI32.RowSizeOf([]uint64{nPatches})              // I32 [n_patches]
 					inpWindowMask := GGMLTypeI32.RowSizeOf([]uint64{nPositions, nPositions}) // I32 [n_positions, n_positions]
-					e.Devices[idx].Computation.Input += GGUFBytesScalar(inpWindowIndex + inpWindowMask)
+					satAddTo(&e.Devices[idx].Computation.Input,
+						GGUFBytesScalar(satAdd(inpWindowIndex, inpWindowMask)))
 				}
 			}
 			// Since the steps between transformer layers are serial,
 			// the allocated memory can be reused for the next layer.
 			// So, we only consider the usage of a certain layer.
 			{
-				compNorm := GGMLTypeF32.RowSizeOf([]uint64{nEmbd, nPositions}) * 2
+				compNorm := satMul(GGMLTypeF32.RowSizeOf([]uint64{nEmbd, nPositions}), 2)
 				compVcur := GGMLTypeF32.RowSizeOf([]uint64{nEmbd, nPositions})
 				compKcur := GGMLTypeF32.RowSizeOf([]uint64{nEmbd, nPositions})
 				compKQcur := GGMLTypeF32.RowSizeOf([]uint64{nPositions, nPositions, nHead})
@@ -2187,7 +2202,8 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 					// so flash attention must not add a buffer here either.
 					compKQcur = GGMLTypeF16.RowSizeOf([]uint64{nPositions, nPositions})
 				}
-				e.Devices[idx].Computation.Compute += GGUFBytesScalar(compNorm + compVcur + compKcur + compKQcur)
+				satAddTo(&e.Devices[idx].Computation.Compute,
+					GGUFBytesScalar(satAdd(compNorm, compVcur, compKcur, compKQcur)))
 			}
 		}
 	}
@@ -2279,10 +2295,11 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 					// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/mtmd-graph.cpp#L354-L358
 					// and
 					// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/models/conformer.cpp#L7-L9.
-					inpEmbd = GGMLTypeF32.RowSizeOf([]uint64{conformerFrames, uint64(a.ClipAudioNumMelBins)}) +
-						GGMLTypeF32.RowSizeOf([]uint64{512, conformerPosRows})
+					inpEmbd = satAdd(
+						GGMLTypeF32.RowSizeOf([]uint64{conformerFrames, uint64(a.ClipAudioNumMelBins)}),
+						GGMLTypeF32.RowSizeOf([]uint64{512, conformerPosRows}))
 				}
-				e.Devices[idx].Computation.Input += GGUFBytesScalar(inpEmbd)
+				satAddTo(&e.Devices[idx].Computation.Input, GGUFBytesScalar(inpEmbd))
 			}
 			// Since the steps between transformer layers are serial,
 			// the allocated memory can be reused for the next layer.
@@ -2314,15 +2331,17 @@ func (gf *GGUFFile) estimateLLaMACppRunInProjector(o *_GGUFRunEstimateOptions, a
 						channels = ti.Dimensions[3]
 					}
 					nMel := uint64(a.ClipAudioNumMelBins)
-					compConformer = GGMLTypeF32.RowSizeOf([]uint64{conformerFrames, nMel}) +
-						2*GGMLTypeF32.RowSizeOf([]uint64{(nMel + 1) / 2, (conformerFrames + 1) / 2, channels})
-					// The relative-position attention adds the rel-shift matrix, the
-					// sequence twice over, and the per-layer position projection, see
-					// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/models/conformer.cpp#L112-L133.
-					compConformer += 2*GGMLTypeF32.RowSizeOf([]uint64{conformerPosRows, nPositions, nHead}) +
-						GGMLTypeF32.RowSizeOf([]uint64{nEmbd, conformerPosRows})
+					compConformer = satAdd(
+						GGMLTypeF32.RowSizeOf([]uint64{conformerFrames, nMel}),
+						satMul(2, GGMLTypeF32.RowSizeOf([]uint64{(nMel + 1) / 2, (conformerFrames + 1) / 2, channels})),
+						// The relative-position attention adds the rel-shift matrix, the
+						// sequence twice over, and the per-layer position projection, see
+						// https://github.com/ggml-org/llama.cpp/blob/279ba5e94eafd82b0ef120dcfae8ba09af4ddc12/tools/mtmd/models/conformer.cpp#L112-L133.
+						satMul(2, GGMLTypeF32.RowSizeOf([]uint64{conformerPosRows, nPositions, nHead})),
+						GGMLTypeF32.RowSizeOf([]uint64{nEmbd, conformerPosRows}))
 				}
-				e.Devices[idx].Computation.Compute += GGUFBytesScalar(compNorm + compVcur + compKcur + compKQcur + compConformer)
+				satAddTo(&e.Devices[idx].Computation.Compute,
+					GGUFBytesScalar(satAdd(compNorm, compVcur, compKcur, compKQcur, compConformer)))
 			}
 		}
 	}
@@ -2601,17 +2620,19 @@ func (e LLaMACppRunEstimate) SummarizeItem(mmap bool, nonUMARamFootprint, nonUMA
 		emi.RAM.HandleOutputLayer = e.Devices[0].HandleOutputLayer
 
 		// UMA.
-		emi.RAM.UMA = fp + wg + kv + cp
+		emi.RAM.UMA = satAdd(fp, wg, kv, cp)
 		if !e.NoMMap && (mmap || e.FullOffloaded) {
-			emi.RAM.UMA -= wg
+			// The weights are offloaded. Without mmap the output and overridden-compute
+			// tensors stay resident on the host, so they must still be counted.
 			if !mmap {
-				emi.RAM.UMA += e.Devices[0].Weight.Output
-				emi.RAM.UMA += e.Devices[0].Weight.ComputeOverridden
+				emi.RAM.UMA = satAdd(fp, kv, cp, e.Devices[0].Weight.Output, e.Devices[0].Weight.ComputeOverridden)
+			} else {
+				emi.RAM.UMA = satAdd(fp, kv, cp)
 			}
 		}
 
 		// NonUMA.
-		emi.RAM.NonUMA = GGUFBytesScalar(nonUMARamFootprint) + emi.RAM.UMA
+		emi.RAM.NonUMA = satAdd(GGUFBytesScalar(nonUMARamFootprint), emi.RAM.UMA)
 	}
 
 	// VRAMs.
@@ -2630,56 +2651,50 @@ func (e LLaMACppRunEstimate) SummarizeItem(mmap bool, nonUMARamFootprint, nonUMA
 			emi.VRAMs[i].Position = d.Position
 
 			// UMA.
-			emi.VRAMs[i].UMA = fp + wg + kv + /* cp */ 0
+			emi.VRAMs[i].UMA = satAdd(fp, wg, kv)
 			if !e.NoMMap && mmap {
-				emi.VRAMs[i].UMA -= wg
-				if d.Remote || d.Position > 0 && d.HandleLastLayer >= 0 || e.Type == "projector" {
-					emi.VRAMs[i].UMA += wg
+				if !(d.Remote || d.Position > 0 && d.HandleLastLayer >= 0 || e.Type == "projector") {
+					// This device does not retain the offloaded weights; drop them from the estimate.
+					emi.VRAMs[i].UMA = satAdd(fp, kv)
 				}
 			}
 
 			// NonUMA.
-			emi.VRAMs[i].NonUMA = GGUFBytesScalar(nonUMAVramFootprint) + fp + wg + kv + cp
 			if !d.Remote && d.Position > 0 && d.HandleLastLayer < 0 {
-				emi.VRAMs[i].NonUMA -= wg + cp
+				emi.VRAMs[i].NonUMA = satAdd(GGUFBytesScalar(nonUMAVramFootprint), fp, kv)
+			} else {
+				emi.VRAMs[i].NonUMA = satAdd(GGUFBytesScalar(nonUMAVramFootprint), fp, wg, kv, cp)
 			}
 		}
 	}
 
 	// Add drafter's usage.
 	if e.Drafter != nil {
-		demi := e.Drafter.SummarizeItem(mmap, 0, 0)
-		emi.RAM.UMA += demi.RAM.UMA
-		emi.RAM.NonUMA += demi.RAM.NonUMA
-		for i, v := range demi.VRAMs {
-			emi.VRAMs[i].UMA += v.UMA
-			emi.VRAMs[i].NonUMA += v.NonUMA
-		}
+		emi.add(e.Drafter.SummarizeItem(mmap, 0, 0))
 	}
 
 	// Add projector's usage.
 	if e.Projector != nil {
-		pemi := e.Projector.SummarizeItem(mmap, 0, 0)
-		emi.RAM.UMA += pemi.RAM.UMA
-		emi.RAM.NonUMA += pemi.RAM.NonUMA
-		for i, v := range pemi.VRAMs {
-			emi.VRAMs[i].UMA += v.UMA
-			emi.VRAMs[i].NonUMA += v.NonUMA
-		}
+		emi.add(e.Projector.SummarizeItem(mmap, 0, 0))
 	}
 
 	// Add adapters' usage.
 	for i := range e.Adapters {
-		aemi := e.Adapters[i].SummarizeItem(false, 0, 0)
-		emi.RAM.UMA += aemi.RAM.UMA
-		emi.RAM.NonUMA += aemi.RAM.NonUMA
-		for j, v := range aemi.VRAMs {
-			emi.VRAMs[j].UMA += v.UMA
-			emi.VRAMs[j].NonUMA += v.NonUMA
-		}
+		emi.add(e.Adapters[i].SummarizeItem(false, 0, 0))
 	}
 
 	return emi
+}
+
+// add accumulates another summary item's RAM and per-device VRAM usage into
+// emi using saturating arithmetic.
+func (emi *LLaMACppRunEstimateSummaryItem) add(other LLaMACppRunEstimateSummaryItem) {
+	satAddTo(&emi.RAM.UMA, other.RAM.UMA)
+	satAddTo(&emi.RAM.NonUMA, other.RAM.NonUMA)
+	for i, v := range other.VRAMs {
+		satAddTo(&emi.VRAMs[i].UMA, v.UMA)
+		satAddTo(&emi.VRAMs[i].NonUMA, v.NonUMA)
+	}
 }
 
 // Summarize returns the corresponding LLaMACppRunEstimateSummary with the given options.
@@ -2708,15 +2723,15 @@ func (e LLaMACppRunEstimate) Summarize(mmap bool, nonUMARamFootprint, nonUMAVram
 }
 
 func (u LLaMACppWeightMemoryUsage) Sum() GGUFBytesScalar {
-	return u.Input + u.Compute + u.ComputeOverridden + u.Output
+	return satAdd(u.Input, u.Compute, u.ComputeOverridden, u.Output)
 }
 
 func (u LLaMACppKVCacheMemoryUsage) Sum() GGUFBytesScalar {
-	return u.Key + u.Value
+	return satAdd(u.Key, u.Value)
 }
 
 func (u LLaMACppComputationMemoryUsage) Sum() GGUFBytesScalar {
-	return u.Footprint + u.Input + max(u.Compute, u.Output)
+	return satAdd(u.Footprint, u.Input, max(u.Compute, u.Output))
 }
 
 // ClipAligning returns the aligned value of x to the nearest multiple of n,
