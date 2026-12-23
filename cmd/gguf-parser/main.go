@@ -755,7 +755,7 @@ func newApp(name string) *cli.App {
 					"ctk",
 				},
 				Usage: "Specify the type of Key cache, " +
-					"which is used to estimate the usage, select from [f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1].",
+					"which is used to estimate the usage, select from [f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1].",
 			},
 			&cli.StringFlag{
 				Destination: &lmcCacheValueType,
@@ -766,7 +766,7 @@ func newApp(name string) *cli.App {
 					"ctv",
 				},
 				Usage: "Specify the type of Value cache, " +
-					"which is used to estimate the usage, select from [f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1].",
+					"which is used to estimate the usage, select from [f32, f16, bf16, f8_e4m3, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1].",
 			},
 			&cli.BoolFlag{
 				Destination: &lmcNoKVOffload,
@@ -2240,6 +2240,8 @@ func toGGMLType(s string) GGMLType {
 		t = GGMLTypeF32
 	case "f16":
 		t = GGMLTypeF16
+	case "f8_e4m3":
+		t = GGMLTypeF8_E4M3
 	case "q8_0":
 		t = GGMLTypeQ8_0
 	case "q4_0":
