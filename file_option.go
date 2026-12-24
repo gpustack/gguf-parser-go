@@ -130,6 +130,7 @@ func UseMMap() GGUFReadOption {
 }
 
 // UseBearerAuth uses the given token as a bearer auth when reading from remote.
+// A redirect gets the token only if it stays on the first host or its subdomains and never leaves https.
 func UseBearerAuth(token string) GGUFReadOption {
 	return func(o *_GGUFReadOptions) {
 		o.BearerAuthToken = token
@@ -137,6 +138,8 @@ func UseBearerAuth(token string) GGUFReadOption {
 }
 
 // UseHeaders uses the given headers when reading from remote.
+// A redirect gets them only if it stays on the first host or its subdomains and never leaves https,
+// but User-Agent and Accept follow every redirect.
 func UseHeaders(headers map[string]string) GGUFReadOption {
 	return func(o *_GGUFReadOptions) {
 		o.Headers = headers

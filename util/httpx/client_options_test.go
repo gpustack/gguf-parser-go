@@ -216,6 +216,25 @@ func TestClientReusedRequestKeepsCredentialsOnTheFirstHost(t *testing.T) {
 	assert.Equal(t, []string{"secret", "", "secret", ""}, got)
 }
 
+func TestClientReusedRequestDropsTheValueOfAnotherClient(t *testing.T) {
+	chain := []string{"http://hub.example/a", "http://cdn.example/b"}
+	proxy, seen := serveWeb(t, chain)
+	req, err := NewGetRequest(chain[0])
+	require.NoError(t, err)
+	for _, value := range []string{"old", "new"} {
+		cli := Client(ClientOptions().
+			WithHeader("X-Api-Key", value).
+			WithTransport(TransportOptions().WithoutKeepalive().WithProxy(http.ProxyURL(proxy))))
+		require.NoError(t, Do(cli, req, nil))
+	}
+
+	got := make([]string, 0, 4)
+	for _, h := range seen() {
+		got = append(got, h.Get("X-Api-Key"))
+	}
+	assert.Equal(t, []string{"old", "", "new", ""}, got)
+}
+
 func TestClientCredentialsOnSchemeChange(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -263,6 +282,7 @@ func TestIsTrustedHop(t *testing.T) {
 		return &http.Request{URL: u, Response: &http.Response{Request: from}}
 	}
 	first := &http.Request{URL: &url.URL{Scheme: "https", Host: "k.example"}}
+	plain := &http.Request{URL: &url.URL{Scheme: "http", Host: "k.example"}}
 
 	cases := []struct {
 		name string
@@ -273,6 +293,12 @@ func TestIsTrustedHop(t *testing.T) {
 		{name: "IPv6 zone is not a subdomain", req: redirect(first, "https://[fe80::1%25.k.example]/"), want: false},
 		{name: "letter outside ASCII is another host", req: redirect(first, "https://\u212A.example/"), want: false},
 		{name: "unknown first request", req: redirect(nil, "https://k.example/"), want: false},
+		{name: "https to https on one host", req: redirect(first, "https://k.example/next"), want: true},
+		{
+			name: "http to https to http on one host",
+			req:  redirect(redirect(plain, "https://k.example/"), "http://k.example/"),
+			want: false,
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

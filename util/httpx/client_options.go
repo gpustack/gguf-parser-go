@@ -120,8 +120,8 @@ func (o *ClientOption) WithHeaders(headers map[string]string) *ClientOption {
 			switch ck := http.CanonicalHeaderKey(k); {
 			case trusted || ck == "User-Agent" || ck == "Accept":
 				req.Header.Set(k, v)
-			case req.Header.Get(k) == v:
-				// A reused request carries the value from an earlier round trip.
+			default:
+				// A reused request can carry a value from an earlier round trip.
 				req.Header.Del(k)
 			}
 		}
