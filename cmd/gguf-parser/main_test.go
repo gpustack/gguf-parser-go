@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	gguf "github.com/gpustack/gguf-parser-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -155,6 +156,20 @@ func runGGUFParserJSON(t *testing.T, args ...string) map[string]any {
 	var o map[string]any
 	require.NoError(t, json.Unmarshal(out, &o))
 	return o
+}
+
+func TestFP8CacheTypeEstimate(t *testing.T) {
+	f, err := gguf.ParseGGUFFile(writeDenseLlamaGGUF(t))
+	require.NoError(t, err)
+
+	// E4M3 stores one byte per element, half the default F16 cache.
+	base := f.EstimateLLaMACppRun().Devices[1].KVCache
+	require.NotZero(t, base.Key)
+	require.NotZero(t, base.Value)
+	fp8 := toGGMLType("f8_e4m3")
+	cache := f.EstimateLLaMACppRun(gguf.WithLLaMACppCacheKeyType(fp8), gguf.WithLLaMACppCacheValueType(fp8)).Devices[1].KVCache
+	assert.Equal(t, base.Key/2, cache.Key)
+	assert.Equal(t, base.Value/2, cache.Value)
 }
 
 func TestBatchSizeFlagAcceptsSub32LogicalBatch(t *testing.T) {

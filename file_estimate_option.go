@@ -305,6 +305,7 @@ var _GGUFEstimateCacheTypeAllowList = []GGMLType{
 	GGMLTypeF32,
 	GGMLTypeF16,
 	GGMLTypeBF16,
+	GGMLTypeF8_E4M3,
 	GGMLTypeQ8_0,
 	GGMLTypeQ4_0, GGMLTypeQ4_1,
 	GGMLTypeIQ4_NL,
