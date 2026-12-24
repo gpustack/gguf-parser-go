@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/gpustack/gguf-parser-go/util/httpx"
@@ -57,6 +58,15 @@ func ParseGGUFFileFromOllamaModel(ctx context.Context, model *OllamaModel, opts 
 	ctx, cancel := o.remoteReadContext(ctx)
 	defer cancel()
 
+	// The token host that the authorization refused, for the error of the request.
+	var refusedTokenHost atomic.Value
+	defer func() {
+		if h, ok := refusedTokenHost.Load().(string); ok && err != nil {
+			err = fmt.Errorf("%w: the registry names the token service %+q, which is not allowed; "+
+				"allow it with UseOllamaTokenHosts", err, h)
+		}
+	}()
+
 	cli := o.HTTPClient
 	if cli == nil {
 		cli = httpx.Client(
@@ -68,7 +78,14 @@ func ParseGGUFFileFromOllamaModel(ctx context.Context, model *OllamaModel, opts 
 				WithTimeout(0).
 				WithRetryBackoff(1*time.Second, 5*time.Second, 10).
 				WithRetryIf(func(resp *http.Response, err error) bool {
-					return httpx.DefaultRetry(resp, err) || OllamaRegistryAuthorizeRetry(resp, cli)
+					if httpx.DefaultRetry(resp, err) {
+						return true
+					}
+					retry, refused := ollamaRegistryAuthorizeRetry(resp, cli, o.OllamaTokenHosts)
+					if refused != "" {
+						refusedTokenHost.Store(refused)
+					}
+					return retry
 				}).
 				WithTransport(
 					httpx.TransportOptions().

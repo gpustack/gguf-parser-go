@@ -363,6 +363,9 @@ $ gguf-parser --ms-repo="unsloth/DeepSeek-R1-Distill-Qwen-7B-GGUF" --ms-file="De
 > [!NOTE]
 >
 > Allow using `--ol-base-url` to override the default Ollama registry endpoint: `https://registry.ollama.ai`.
+>
+> The token service of a private registry must be on the host and port of the registry. If it is on another
+> host, a library caller passes `UseOllamaTokenHosts`.
 
 ```shell
 $ gguf-parser --ol-model="llama3.3"
