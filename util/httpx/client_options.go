@@ -1,6 +1,7 @@
 package httpx
 
 import (
+	"encoding/base64"
 	"errors"
 	"math"
 	"net/http"
@@ -89,37 +90,86 @@ func (o *ClientOption) WithUserAgent(ua string) *ClientOption {
 }
 
 // WithBearerAuth sets the bearer token.
+// On a redirect, it follows the rules of WithHeaders.
 func (o *ClientOption) WithBearerAuth(token string) *ClientOption {
-	return o.WithRoundTripper(func(req *http.Request) error {
-		req.Header.Set("Authorization", "Bearer "+token)
-		return nil
-	})
+	return o.WithHeader("Authorization", "Bearer "+token)
 }
 
 // WithBasicAuth sets the basic authentication.
+// On a redirect, it follows the rules of WithHeaders.
 func (o *ClientOption) WithBasicAuth(username, password string) *ClientOption {
-	return o.WithRoundTripper(func(req *http.Request) error {
-		req.SetBasicAuth(username, password)
-		return nil
-	})
+	return o.WithHeader("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(username+":"+password)))
 }
 
 // WithHeader sets the header.
+// On a redirect, it follows the rules of WithHeaders.
 func (o *ClientOption) WithHeader(key, value string) *ClientOption {
+	return o.WithHeaders(map[string]string{key: value})
+}
+
+// WithHeaders sets the headers.
+//
+// The headers can hold credentials, so they follow a redirect only to the first host
+// or a subdomain of it, and never from https to another scheme.
+// Once a redirect chain breaks that rule, the later hops do not get them either.
+// User-Agent and Accept follow every redirect.
+func (o *ClientOption) WithHeaders(headers map[string]string) *ClientOption {
 	return o.WithRoundTripper(func(req *http.Request) error {
-		req.Header.Set(key, value)
+		trusted := isTrustedHop(req)
+		for k, v := range headers {
+			switch ck := http.CanonicalHeaderKey(k); {
+			case trusted || ck == "User-Agent" || ck == "Accept":
+				req.Header.Set(k, v)
+			case req.Header.Get(k) == v:
+				// A reused request carries the value from an earlier round trip.
+				req.Header.Del(k)
+			}
+		}
 		return nil
 	})
 }
 
-// WithHeaders sets the headers.
-func (o *ClientOption) WithHeaders(headers map[string]string) *ClientOption {
-	return o.WithRoundTripper(func(req *http.Request) error {
-		for k, v := range headers {
-			req.Header.Set(k, v)
+// isTrustedHop reports whether the redirect chain that leads to req stays on the
+// first host or its subdomains, and never leaves https.
+// It is true for a request that is not a redirect.
+func isTrustedHop(req *http.Request) bool {
+	first := req
+	for first.Response != nil {
+		if first.Response.Request == nil {
+			return false
 		}
-		return nil
-	})
+		first = first.Response.Request
+	}
+
+	host := toLowerASCII(first.URL.Hostname())
+	for r := req; r != first; r = r.Response.Request {
+		if r.Response.Request.URL.Scheme == "https" && r.URL.Scheme != "https" {
+			return false
+		}
+		if !isDomainOrSubdomain(toLowerASCII(r.URL.Hostname()), host) {
+			return false
+		}
+	}
+	return true
+}
+
+// isDomainOrSubdomain is the rule of net/http for sensitive headers on a redirect.
+func isDomainOrSubdomain(sub, parent string) bool {
+	if sub == parent {
+		return true
+	}
+	// An IPv6 address or zone is not a subdomain.
+	return !strings.ContainsAny(sub, ":%") && strings.HasSuffix(sub, "."+parent)
+}
+
+// toLowerASCII leaves other letters as they are, so that they cannot fold into another host name.
+func toLowerASCII(s string) string {
+	return strings.Map(func(r rune) rune {
+		if 'A' <= r && r <= 'Z' {
+			return r + 'a' - 'A'
+		}
+		return r
+	}, s)
 }
 
 // WithRoundTripper sets the round tripper.
