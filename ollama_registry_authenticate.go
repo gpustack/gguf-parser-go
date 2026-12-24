@@ -21,7 +21,6 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"github.com/gpustack/gguf-parser-go/util/funcx"
 	"github.com/gpustack/gguf-parser-go/util/httpx"
 	"github.com/gpustack/gguf-parser-go/util/osx"
 	"github.com/gpustack/gguf-parser-go/util/stringx"
@@ -48,7 +47,7 @@ func OllamaRegistryAuthorizeRetry(resp *http.Response, cli *http.Client) bool {
 		return false
 	}
 
-	if resp.StatusCode != http.StatusUnauthorized && resp.Request == nil {
+	if resp.StatusCode != http.StatusUnauthorized || resp.Request == nil {
 		// Not unauthorized, return.
 		return false
 	}
@@ -65,7 +64,11 @@ func OllamaRegistryAuthorizeRetry(resp *http.Response, cli *http.Client) bool {
 		// No authentication token, return.
 		return false
 	}
-	authzToken := funcx.MustNoError(OllamaRegistryAuthorize(req.Context(), cli, authnToken))
+	authzToken, err := OllamaRegistryAuthorize(req.Context(), cli, authnToken)
+	if err != nil {
+		// The caller gets the response of the registry.
+		return false
+	}
 	req.Header.Set(httpHeaderAuthorization, tokenPrefix+authzToken)
 	return true
 }
