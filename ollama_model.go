@@ -402,6 +402,9 @@ func (ol *OllamaModelLayer) BlobURL() *url.URL {
 func (ol *OllamaModelLayer) FetchBlob(ctx context.Context, cli *http.Client) ([]byte, error) {
 	var b []byte
 	err := ol.FetchBlobFunc(ctx, cli, func(resp *http.Response) error {
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("status code %d", resp.StatusCode)
+		}
 		b = httpx.BodyBytes(resp)
 		return nil
 	})
