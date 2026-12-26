@@ -46,6 +46,8 @@ func TestOllamaRegistryAuthorizeRetryRealm(t *testing.T) {
 		{name: "relative realm", registry: "http://registry.example", realm: "/token"},
 		{name: "known token host of another registry", registry: "https://registry.example", realm: "https://ollama.com/token", refused: "ollama.com"},
 		{name: "known token host over http", registry: "https://registry.ollama.ai", realm: "http://ollama.com/token"},
+		{name: "known registry over http to ollama token host", registry: "http://registry.ollama.ai", realm: "https://ollama.com/token", refused: "ollama.com"},
+		{name: "known registry over http to hf token host", registry: "http://hf.co", realm: "https://huggingface.co/token", refused: "huggingface.co"},
 		{name: "unparseable realm", registry: "https://registry.example", realm: "https://%zz/token"},
 		{name: "host that ends like the registry", registry: "https://registry.example", realm: "https://evilregistry.example/token", refused: "evilregistry.example"},
 		{name: "dotted capital I in the realm", registry: "https://registry.example", realm: "https://reg\u0130stry.example/token", refused: "reg\u0130stry.example"},

@@ -117,7 +117,7 @@ func isOllamaTokenRealmTrusted(registry, realm *url.URL, tokenHosts []string) bo
 	if host == "" {
 		return false
 	}
-	return host == reg || host == ollamaKnownTokenHosts[reg] ||
+	return host == reg || (registry.Scheme == "https" && host == ollamaKnownTokenHosts[reg]) ||
 		slices.ContainsFunc(tokenHosts, func(h string) bool {
 			return host == hostWithoutDefaultPort(&url.URL{Scheme: realm.Scheme, Host: h})
 		})
