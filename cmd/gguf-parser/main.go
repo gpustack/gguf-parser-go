@@ -219,7 +219,8 @@ func newApp(name string) *cli.App {
 				Category:    "Model/Remote",
 				Name:        "header",
 				Usage: "Custom HTTP header in \"Key: Value\" format, " +
-					"works with \"--url/--draft-url\".",
+					"works with \"--url/--draft-url\". A redirect to another domain or from https to http " +
+					"gets only User-Agent and Accept.",
 			},
 			&cli.StringFlag{
 				Destination: &hfRepo,
