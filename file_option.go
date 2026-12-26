@@ -53,6 +53,9 @@ type (
 		// addresses on the client the parser constructs; it has no effect when
 		// HTTPClient is set.
 		RejectPrivateIPs bool
+
+		// OllamaTokenHosts are the extra hosts that an Ollama registry may name for its token service.
+		OllamaTokenHosts []string
 	}
 
 	// GGUFReadOption is the option for reading the file.
@@ -231,6 +234,17 @@ func UseHTTPClient(cli *http.Client) GGUFReadOption {
 func RejectPrivateIPs() GGUFReadOption {
 	return func(o *_GGUFReadOptions) {
 		o.RejectPrivateIPs = true
+	}
+}
+
+// UseOllamaTokenHosts allows an Ollama registry to name a token service on the given hosts,
+// each as "host" or "host:port". Without it, the token service must be on the host and port
+// of the registry, or be the known token service of a public registry.
+//
+// It applies to the client the parser constructs; it has no effect when UseHTTPClient is set.
+func UseOllamaTokenHosts(hosts ...string) GGUFReadOption {
+	return func(o *_GGUFReadOptions) {
+		o.OllamaTokenHosts = hosts
 	}
 }
 
